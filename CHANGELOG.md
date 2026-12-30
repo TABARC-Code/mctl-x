@@ -6,6 +6,12 @@ change behaviour.
 
 ## [Unreleased]
 
+### MCTL-X documentation
+
+- Defined the fork's standalone scientific and fictional mission-control direction, with a phased development roadmap and acceptance gates.
+- Added mission-system design notes, project description and development status. Preserved the original upstream README.
+- Documented the independently staged cache-recovery and read-only API branches. No application code or release version changed on the default branch.
+
 ## [0.2.0] - 2026-11-07
 
 More vehicles, more themes, and a display that runs by itself. Tiangong, Voyager 1 and 2 and New Horizons join the
