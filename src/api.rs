@@ -9,13 +9,19 @@ use std::time::{Duration, Instant};
 const MAX_HEADER: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+// Dec 2026: SQLite is handy for playback but it isn't the current engine state. Export the
+// published snapshot instead, and leave the recorder out of the way.
 fn snapshot(world: &World, offline: bool) -> Value {
+    // A running clock doesn't mean the observations are fresh. Leave the source status and age
+    // in the response so clients can make that distinction themselves.
     let mode = match world.clock.mode {
         ClockMode::Live if offline => "offline",
         ClockMode::Live => "live",
         ClockMode::Sim => "simulated",
         ClockMode::Replay => "replay",
     };
+    // Small enough for the first local clients. If the catalogue grows, add paging rather
+    // than sending the whole solar system in one lump.
     let vehicles: Vec<_> = world.vehicles.iter().take(128).map(|v| {
         let solution = v.solution.as_ref().map(|s| json!({
             "source": s.source,
@@ -50,6 +56,8 @@ fn snapshot(world: &World, offline: bool) -> Value {
 }
 
 fn route(header: &str, port: u16) -> Option<&'static str> {
+    // Only local reads for now. The Host check also stops an unrelated site name being
+    // accepted just because its DNS happens to point here.
     let mut lines = header.split("\r\n");
     let first = lines.next()?;
     let mut host = lines.filter_map(|line| {
@@ -97,9 +105,13 @@ fn handle(mut stream: TcpStream, bus: &Bus, port: u16, offline: bool) -> std::io
 }
 
 pub fn serve(bus: &Bus, port: u16, offline: bool) -> anyhow::Result<()> {
+    // Deliberately loopback. A shared display network needs an authenticated transport,
+    // not a convenient change to 0.0.0.0. Leave that for the proper gateway.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let port = listener.local_addr()?.port();
     eprintln!("MCTL read-only API: http://127.0.0.1:{port}/api/v1/snapshot");
+    // One connection at a time for this prototype. Revisit once there are several stations;
+    // the engine snapshot shouldn't end up waiting on a slow display client.
     for result in listener.incoming() {
         match result {
             Ok(client) => {
