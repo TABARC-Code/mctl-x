@@ -463,7 +463,7 @@ fn main() -> Result<()> {
 
     match cli.command {
         Some(Command::Api { port }) => {
-            // Same engine as the console, just without a window. No second propagation loop.
+            // Use the same engine. No point running another propagation loop.
             let (live, _engine) =
                 start_live(&cfg, cli.vehicle.as_deref(), cli.offline, !cli.no_record)?;
             api::serve(&live.bus, port, cli.offline)
