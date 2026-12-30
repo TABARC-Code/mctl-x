@@ -57,6 +57,7 @@ mctl-gui = { version = "0.2.0", path = "crates/mctl-gui" }
 mctl-store = { path = "crates/mctl-store" }
 mctl-sim = { version = "0.2.0", path = "crates/mctl-sim" }
 mctl-sources = { version = "0.2.0", path = "crates/mctl-sources" }
+serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "signal"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

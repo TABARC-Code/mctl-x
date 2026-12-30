@@ -1,6 +1,8 @@
 //! `mctl`: mission control display. One binary: the console (default), plus `check`, `shot`,
 //! `bench` and `isslive` subcommands.
 
+mod api;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -170,6 +172,11 @@ struct GuiArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Start a headless, local read-only snapshot API.
+    Api {
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+    },
     /// Print the licence, credits and the third-party notices, then exit.
     About,
     /// Validate the configuration and fetch every source once, then exit (non-zero on any failure).
@@ -455,6 +462,11 @@ fn main() -> Result<()> {
     tracing::info!(log = ?log_path, "mctl starting");
 
     match cli.command {
+        Some(Command::Api { port }) => {
+            let (live, _engine) =
+                start_live(&cfg, cli.vehicle.as_deref(), cli.offline, !cli.no_record)?;
+            api::serve(&live.bus, port, cli.offline)
+        }
         Some(Command::Isslive {
             demo,
             config,
