@@ -130,15 +130,17 @@ impl Store {
             path: path.to_owned(),
             source,
         };
-        let conn = Connection::open(path).map_err(db)?;
-        conn.pragma_update(None, "journal_mode", "WAL")
+        let mut conn = Connection::open(path).map_err(db)?;
+
+        // Check what we've actually opened before changing its journal mode.
+        // Also don't leave half a schema behind if the first open fails.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(db)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(db)?;
-        let found: i64 = conn
+        let found: i64 = tx
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(db)?;
-        let fresh = found == 0 && !Self::has_tables(&conn).map_err(db)?;
+        let fresh = found == 0 && !Self::has_tables(&tx).map_err(db)?;
         if !fresh && found != SCHEMA_VERSION {
             return Err(StoreError::Version {
                 path: path.to_owned(),
@@ -146,10 +148,15 @@ impl Store {
             });
         }
         if fresh {
-            conn.execute_batch(SCHEMA).map_err(db)?;
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            tx.execute_batch(SCHEMA).map_err(db)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(db)?;
         }
+        tx.commit().map_err(db)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(db)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(db)?;
         Ok(Self {
             conn,
             path: path.to_owned(),
@@ -625,6 +632,60 @@ mod tests {
             Err(StoreError::Version { found: 99, .. }) => {}
             other => panic!("expected a version error, got {:?}", other.map(|_| ())),
         }
+    }
+
+    #[test]
+    fn a_foreign_database_is_left_in_its_original_journal_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("foreign.db");
+        let conn = Connection::open(&p).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        conn.execute_batch("CREATE TABLE other (value TEXT); INSERT INTO other VALUES ('keep');")
+            .unwrap();
+        drop(conn);
+
+        assert!(matches!(
+            Store::open(&p),
+            Err(StoreError::Version { found: 0, .. })
+        ));
+
+        let conn = Connection::open(&p).unwrap();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        let value: String = conn
+            .query_row("SELECT value FROM other", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        assert_eq!(value, "keep");
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_failed_schema_transaction_rolls_back_version_and_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("failed.db");
+        let mut conn = Connection::open(&p).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(SCHEMA).unwrap();
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
+            assert!(tx.execute_batch("CREATE TABLE state (duplicate INTEGER);").is_err());
+            // No commit.
+        }
+        assert!(!Store::has_tables(&conn).unwrap());
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(conn);
+        assert!(Store::open(&p).is_ok());
     }
 
     #[test]
