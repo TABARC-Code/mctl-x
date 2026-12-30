@@ -30,6 +30,8 @@ pub enum CacheError {
     Http { url: String, status: u16 },
     #[error("GET {url}: empty body")]
     Empty { url: String },
+    #[error("GET {url}: rejected response: {reason}")]
+    Rejected { url: String, reason: String },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -135,7 +137,25 @@ impl HttpCache {
         min_interval_s: f64,
         now: f64,
     ) -> Result<Refresh, CacheError> {
-        let cached = self.load(key)?;
+        self.refresh_validated(key, url, min_interval_s, now, |_| Ok(()))
+    }
+
+    /// Reject malformed payloads before replacing the previous usable cache.
+    pub fn refresh_validated(
+        &self,
+        key: &str,
+        url: &str,
+        min_interval_s: f64,
+        now: f64,
+        validate: impl Fn(&str) -> Result<(), String>,
+    ) -> Result<Refresh, CacheError> {
+        let cached = match self.load(key) {
+            Ok(Some(c)) if validate(&c.body).is_ok() => Some(c),
+            Ok(_) | Err(CacheError::Corrupt { .. }) => None,
+            Err(CacheError::Io { ref source, .. })
+                if source.kind() == std::io::ErrorKind::InvalidData => None,
+            Err(e) => return Err(e),
+        };
         if let Some(c) = &cached
             && now - c.meta.checked_at < min_interval_s
         {
@@ -177,14 +197,24 @@ impl HttpCache {
                 let mut body = String::new();
                 resp.body_mut()
                     .as_reader()
-                    .take(MAX_BODY_BYTES)
+                    .take(MAX_BODY_BYTES + 1)
                     .read_to_string(&mut body)
                     .map_err(|e| net(&e))?;
+                if body.len() as u64 > MAX_BODY_BYTES {
+                    return Err(CacheError::Rejected {
+                        url: url.to_owned(),
+                        reason: "response exceeds byte limit".into(),
+                    });
+                }
                 if body.trim().is_empty() {
                     return Err(CacheError::Empty {
                         url: url.to_owned(),
                     });
                 }
+                validate(&body).map_err(|reason| CacheError::Rejected {
+                    url: url.to_owned(),
+                    reason,
+                })?;
                 let meta = Meta {
                     etag,
                     last_modified,
@@ -322,6 +352,37 @@ mod tests {
             c.refresh("other", "http://127.0.0.1:1/x", 0.0, 3.0),
             Err(CacheError::Network { .. })
         ));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn half_written_cache_recovers_without_conditional_headers() {
+        let m = mock();
+        let (c, dir) = cache();
+        std::fs::write(dir.join("k"), "body only").unwrap();
+        assert!(matches!(
+            c.refresh("k", &m.url, 100.0, 1.0).unwrap(),
+            Refresh::Updated(_)
+        ));
+        assert_eq!(m.requests.lock().unwrap()[0], "");
+        assert_eq!(c.load("k").unwrap().unwrap().body, "hello");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rejected_download_does_not_replace_last_good_cache() {
+        let m = mock();
+        let (c, dir) = cache();
+        c.store("k", "previous", &Meta::default()).unwrap();
+        let result = c.refresh_validated("k", &m.url, 0.0, 2.0, |body| {
+            if body == "previous" {
+                Ok(())
+            } else {
+                Err("invalid payload".into())
+            }
+        });
+        assert!(matches!(result, Err(CacheError::Rejected { .. })));
+        assert_eq!(c.load("k").unwrap().unwrap().body, "previous");
         std::fs::remove_dir_all(dir).ok();
     }
 

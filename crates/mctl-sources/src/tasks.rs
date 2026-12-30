@@ -533,7 +533,9 @@ fn supervise(
         };
         let (mut done, mut errors) = (false, Vec::new());
         for url in &spec.urls_at(Utc(now)) {
-            match cache.refresh(&spec.cache_key, url, interval, now) {
+            match cache.refresh_validated(&spec.cache_key, url, interval, now, |body| {
+                spec.parse(body).map(|_| ())
+            }) {
                 Ok(Refresh::NotDue | Refresh::NotModified) => {
                     done = true;
                     break;
