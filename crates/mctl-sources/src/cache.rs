@@ -124,6 +124,8 @@ impl HttpCache {
     }
 
     fn store(&self, key: &str, body: &str, meta: &Meta) -> Result<(), CacheError> {
+        // Still two renames rather than one transaction. A crash between them is possible;
+        // proper generation-based cache commits are worth a separate pass.
         Self::write_atomic(&self.body_path(key), body.as_bytes())?;
         let json = serde_json::to_vec_pretty(meta).expect("Meta serialises");
         Self::write_atomic(&self.meta_path(key), &json)
@@ -137,6 +139,7 @@ impl HttpCache {
         min_interval_s: f64,
         now: f64,
     ) -> Result<Refresh, CacheError> {
+        // Kept the old entry point for the schedule readers. Don't make every caller pay for this fix.
         self.refresh_validated(key, url, min_interval_s, now, |_| Ok(()))
     }
 
@@ -149,6 +152,8 @@ impl HttpCache {
         now: f64,
         validate: impl Fn(&str) -> Result<(), String>,
     ) -> Result<Refresh, CacheError> {
+        // The old path returned the cache error before it could fetch anything. A half-written
+        // entry then stayed broken indefinitely. Treat that copy as absent, not as a valid ETag.
         let cached = match self.load(key) {
             Ok(Some(c)) if validate(&c.body).is_ok() => Some(c),
             Ok(_) | Err(CacheError::Corrupt { .. }) => None,
@@ -211,6 +216,8 @@ impl HttpCache {
                         url: url.to_owned(),
                     });
                 }
+                // A 200 isn't proof the contents are any use. Keep the last good response until
+                // the parser is happy; losing a usable orbit to a bad download is daft.
                 validate(&body).map_err(|reason| CacheError::Rejected {
                     url: url.to_owned(),
                     reason,

@@ -172,6 +172,7 @@ pub struct FieldView {
     pub state: FieldState,
 }
 
+// Dec 2026: moved the tests below the public types. Clippy finally had something to say about it.
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -533,6 +533,8 @@ fn supervise(
         };
         let (mut done, mut errors) = (false, Vec::new());
         for url in &spec.urls_at(Utc(now)) {
+            // Validation happens before the cache write now. We parse again for the payload below.
+            // Not ideal, but I'd rather get recovery right before trying to save a parse.
             match cache.refresh_validated(&spec.cache_key, url, interval, now, |body| {
                 spec.parse(body).map(|_| ())
             }) {
