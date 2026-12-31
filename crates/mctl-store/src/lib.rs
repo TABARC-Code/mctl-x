@@ -5,8 +5,10 @@
 //! Replay (FR-63) reads this schema and arrives with the sim milestone.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
+};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,8 +22,11 @@ pub const SCHEMA_VERSION: i64 = 1;
 const COMMIT_EVERY_S: f64 = 1.0;
 /// Records per transaction at most.
 const COMMIT_MAX_RECORDS: usize = 2_000;
-// Two batches in the queue for now. Look at a byte limit as well, some of the raw blobs are big.
+// Two batches in the queue for now.
 const RECORD_QUEUE_CAPACITY: usize = 4_000;
+// Dec 2026: count the raw blobs too, not just the number of records. Includes the batch being written.
+const RECORD_MEMORY_BUDGET: usize = 64 * 1024 * 1024;
+const WRITE_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// How often retention runs while recording, seconds.
 const RETENTION_EVERY_S: f64 = 3_600.0;
 /// Fraction of the oldest rows deleted per pass when the file is over its size limit.
@@ -93,6 +98,47 @@ pub enum Record {
 }
 
 impl Record {
+    fn retained_bytes(&self) -> usize {
+        let strings = match self {
+            Self::State {
+                vehicle,
+                source,
+                quality,
+                ..
+            } => {
+                vehicle.capacity() + source.capacity() + quality.capacity()
+            }
+            Self::Telemetry { item_id, text, .. } => {
+                item_id.capacity() + text.as_ref().map_or(0, String::capacity)
+            }
+            Self::Elements {
+                vehicle,
+                source,
+                blob,
+                ..
+            } => {
+                vehicle.capacity() + source.capacity() + blob.capacity()
+            }
+            Self::Event {
+                vehicle,
+                kind,
+                payload,
+                ..
+            } => {
+                vehicle.as_ref().map_or(0, String::capacity) + kind.capacity() + payload.capacity()
+            }
+            Self::CwLog {
+                rule,
+                from_state,
+                to_state,
+                ..
+            } => {
+                rule.capacity() + from_state.capacity() + to_state.capacity()
+            }
+        };
+        std::mem::size_of::<PendingRecord>() + strings
+    }
+
     /// An event row whose payload is `{"text": ...}`.
     pub fn log_event(t: Utc, vehicle: Option<&str>, kind: &str, text: &str) -> Self {
         Self::Event {
@@ -326,6 +372,13 @@ impl Store {
 
     /// Insert records in one transaction.
     pub fn write(&mut self, records: &[Record]) -> Result<(), StoreError> {
+        self.write_records(records)
+    }
+
+    fn write_records<'a>(
+        &mut self,
+        records: impl IntoIterator<Item = &'a Record>,
+    ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         for r in records {
             match r {
@@ -492,22 +545,72 @@ pub enum RecordSendError {
     Closed,
 }
 
+// Keep the reservation with the record until it leaves the writer batch, including on error.
+struct Reservation {
+    used: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+struct PendingRecord {
+    record: Record,
+    _reservation: Reservation,
+}
+
 /// Clones share the same bounded queue and can all be closed by the recorder.
 #[derive(Clone)]
 pub struct RecorderSender {
-    tx: Arc<Mutex<Option<SyncSender<Record>>>>,
+    tx: Arc<Mutex<Option<SyncSender<PendingRecord>>>>,
     dropped: Arc<AtomicU64>,
+    used: Arc<AtomicUsize>,
+    limit: usize,
+    receiver_closed: Arc<AtomicBool>,
+}
+
+/// A receiver for the bounded recording queue.
+pub struct RecorderReceiver {
+    rx: Receiver<PendingRecord>,
+    closed: Arc<AtomicBool>,
+}
+
+impl RecorderReceiver {
+    pub fn try_recv(&self) -> Result<Record, TryRecvError> {
+        self.rx.try_recv().map(|pending| pending.record)
+    }
+
+    pub fn try_iter(&self) -> impl Iterator<Item = Record> + '_ {
+        self.rx.try_iter().map(|pending| pending.record)
+    }
+}
+
+impl Drop for RecorderReceiver {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
 }
 
 impl RecorderSender {
-    pub fn bounded(capacity: usize) -> (Self, Receiver<Record>) {
+    pub fn bounded(capacity: usize) -> (Self, RecorderReceiver) {
+        Self::with_budget(capacity, RECORD_MEMORY_BUDGET)
+    }
+
+    fn with_budget(capacity: usize, limit: usize) -> (Self, RecorderReceiver) {
         let (tx, rx) = sync_channel(capacity);
+        let closed = Arc::new(AtomicBool::new(false));
         (
             Self {
                 tx: Arc::new(Mutex::new(Some(tx))),
                 dropped: Arc::new(AtomicU64::new(0)),
+                used: Arc::new(AtomicUsize::new(0)),
+                limit,
+                receiver_closed: Arc::clone(&closed),
             },
-            rx,
+            RecorderReceiver { rx, closed },
         )
     }
 
@@ -515,7 +618,25 @@ impl RecorderSender {
     pub fn try_send(&self, record: Record) -> Result<(), RecordSendError> {
         let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let tx = guard.as_ref().ok_or(RecordSendError::Closed)?;
-        match tx.try_send(record) {
+        if self.receiver_closed.load(Ordering::Relaxed) {
+            return Err(RecordSendError::Closed);
+        }
+
+        let bytes = record.retained_bytes();
+        // Producers are serialised here; the receiver can only release reservations.
+        if bytes > self.limit.saturating_sub(self.used.load(Ordering::Relaxed)) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return Err(RecordSendError::Full);
+        }
+        self.used.fetch_add(bytes, Ordering::Relaxed);
+        let pending = PendingRecord {
+            record,
+            _reservation: Reservation {
+                used: Arc::clone(&self.used),
+                bytes,
+            },
+        };
+        match tx.try_send(pending) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -577,21 +698,38 @@ impl Drop for Recorder {
     }
 }
 
+// Hmmm, one retry for a temporary lock. Don't keep trying on a broken or full disk.
+fn retry_busy(mut write: impl FnMut() -> Result<(), StoreError>) -> Result<(), StoreError> {
+    match write() {
+        Err(StoreError::Sql(rusqlite::Error::SqliteFailure(err, _)))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            tracing::warn!("recording database busy; retrying batch");
+            std::thread::sleep(WRITE_RETRY_DELAY);
+            write()
+        }
+        result => result,
+    }
+}
+
 fn run_writer(
     store: &mut Store,
-    rx: &Receiver<Record>,
+    rx: &RecorderReceiver,
     dropped: &AtomicU64,
     retention_s: f64,
     max_bytes: u64,
 ) {
-    let mut buf: Vec<Record> = Vec::new();
+    let mut buf: Vec<PendingRecord> = Vec::new();
     let mut last_commit = Instant::now();
     let mut last_retention: Option<Instant> = None;
     loop {
         let wait = Duration::from_secs_f64(
             (COMMIT_EVERY_S - last_commit.elapsed().as_secs_f64()).max(0.0),
         );
-        let closed = match rx.recv_timeout(wait) {
+        let closed = match rx.rx.recv_timeout(wait) {
             Ok(r) => {
                 buf.push(r);
                 false
@@ -604,14 +742,15 @@ fn run_writer(
             || last_commit.elapsed().as_secs_f64() >= COMMIT_EVERY_S
         {
             if !buf.is_empty() {
-                if let Err(e) = store.write(&buf) {
+                if let Err(e) = retry_busy(|| store.write_records(buf.iter().map(|p| &p.record)))
+                {
                     tracing::error!(error = %e, dropped = buf.len(), "recording failed; these records are lost");
                 }
                 buf.clear();
             }
             let lost = dropped.swap(0, Ordering::Relaxed);
             if lost > 0 {
-                tracing::warn!(dropped = lost, "recording queue full; records lost");
+                tracing::warn!(dropped = lost, "recording queue or memory limit reached; records lost");
             }
             last_commit = Instant::now();
         }
@@ -933,16 +1072,101 @@ mod tests {
     }
 
     #[test]
+    fn memory_budget_includes_records_already_in_the_writer_batch() {
+        let sample = state(1.0);
+        let bytes = sample.retained_bytes();
+        let (tx, rx) = RecorderSender::with_budget(4, bytes);
+        assert_eq!(tx.try_send(sample), Ok(()));
+        let pending = rx.rx.try_recv().unwrap();
+        assert_eq!(tx.used.load(Ordering::Relaxed), bytes);
+        assert_eq!(tx.try_send(state(2.0)), Err(RecordSendError::Full));
+        drop(pending);
+        assert_eq!(tx.used.load(Ordering::Relaxed), 0);
+        assert_eq!(tx.try_send(state(3.0)), Ok(()));
+        assert_eq!(rx.try_recv().unwrap(), state(3.0));
+        assert_eq!(tx.used.load(Ordering::Relaxed), 0);
+        assert_eq!(tx.dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn oversized_records_are_rejected_and_a_closed_receiver_is_detected() {
+        let (tx, rx) = RecorderSender::with_budget(4, 1024);
+        let large = Record::Elements {
+            vehicle: "iss".into(),
+            source: "GP".into(),
+            epoch: None,
+            fetched_at: Utc(1.0),
+            blob: String::with_capacity(4096),
+        };
+        assert_eq!(tx.try_send(large), Err(RecordSendError::Full));
+        assert_eq!(tx.used.load(Ordering::Relaxed), 0);
+        assert_eq!(tx.try_send(state(1.0)), Ok(()));
+        drop(rx);
+        assert_eq!(tx.used.load(Ordering::Relaxed), 0);
+        assert_eq!(tx.try_send(state(2.0)), Err(RecordSendError::Closed));
+    }
+
+    #[test]
+    fn a_temporary_database_lock_retries_the_batch_once() {
+        let (_d, mut s) = store();
+        let locker = Connection::open(s.path()).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        s.conn.busy_timeout(Duration::ZERO).unwrap();
+        let mut attempts = 0;
+        retry_busy(|| {
+            attempts += 1;
+            let result = s.write(&[state(1.0)]);
+            if attempts == 1 {
+                assert!(result.is_err());
+                locker.execute_batch("ROLLBACK").unwrap();
+            }
+            result
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(s.count("state").unwrap(), 1);
+    }
+
+    #[test]
+    fn persistent_locks_and_other_failures_do_not_loop() {
+        let (_d, mut s) = store();
+        let locker = Connection::open(s.path()).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        s.conn.busy_timeout(Duration::ZERO).unwrap();
+        let mut attempts = 0;
+        assert!(retry_busy(|| {
+            attempts += 1;
+            s.write(&[state(1.0)])
+        })
+        .is_err());
+        assert_eq!(attempts, 2);
+        locker.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(s.count("state").unwrap(), 0);
+        s.conn.execute_batch("DROP TABLE state").unwrap();
+        attempts = 0;
+        assert!(retry_busy(|| {
+            attempts += 1;
+            s.write(&[state(1.0)])
+        })
+        .is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
     fn bounded_queue_rejects_new_records_and_recovers_when_drained() {
         let (tx, rx) = RecorderSender::bounded(2);
         let clone = tx.clone();
         let first = state(1.0);
         let second = state(2.0);
         let third = state(3.0);
-        assert_eq!(tx.try_send(first.clone()), Ok(()));
-        assert_eq!(clone.try_send(second.clone()), Ok(()));
+        let first_copy = first.clone();
+        let second_copy = second.clone();
+        let expected_bytes = first_copy.retained_bytes() + second_copy.retained_bytes();
+        assert_eq!(tx.try_send(first_copy), Ok(()));
+        assert_eq!(clone.try_send(second_copy), Ok(()));
         assert_eq!(tx.try_send(third.clone()), Err(RecordSendError::Full));
         assert_eq!(tx.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(tx.used.load(Ordering::Relaxed), expected_bytes);
         assert_eq!(rx.try_recv().unwrap(), first);
         assert_eq!(clone.try_send(third.clone()), Ok(()));
         tx.close();
