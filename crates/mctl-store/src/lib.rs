@@ -46,6 +46,11 @@ pub enum StoreError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("reading file metadata {path}: {source}")]
+    Metadata {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("sqlite: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("unknown table {0:?}; known: {known}", known = TABLES.join(", "))]
@@ -405,6 +410,39 @@ impl Store {
         Ok((pages * size) as u64)
     }
 
+    /// SQLite pages currently in use; free pages can be reused without growing the database.
+    pub fn used_bytes(&self) -> Result<u64, StoreError> {
+        let free: i64 = self
+            .conn
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+        let page: i64 = self
+            .conn
+            .pragma_query_value(None, "page_size", |r| r.get(0))?;
+        Ok(self.size_bytes()?.saturating_sub((free * page) as u64))
+    }
+
+    /// Combined file lengths of the database, WAL and shared-memory sidecar.
+    /// These are file lengths, not filesystem block usage.
+    pub fn file_bytes(&self) -> Result<u64, StoreError> {
+        let size = |path: &Path, optional: bool| -> Result<u64, StoreError> {
+            match std::fs::metadata(path) {
+                Ok(meta) => Ok(meta.len()),
+                Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                Err(source) => Err(StoreError::Metadata {
+                    path: path.to_owned(),
+                    source,
+                }),
+            }
+        };
+        let mut total = size(&self.path, false)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut name = self.path.as_os_str().to_owned();
+            name.push(suffix);
+            total = total.saturating_add(size(Path::new(&name), true)?);
+        }
+        Ok(total)
+    }
+
     /// Delete rows older than `max_age_s` before `now`. Element sets are kept twice as long, since
     /// they are small and the only record of what the sources said. Returns rows deleted.
     pub fn prune_by_age(&mut self, now: Utc, max_age_s: f64) -> Result<usize, StoreError> {
@@ -426,35 +464,29 @@ impl Store {
         Ok(n)
     }
 
-    /// Delete the oldest rows of the bulky tables until the database is at most `max_bytes`, or until
-    /// there is nothing bulky left to delete. Returns rows deleted.
+    /// Delete the oldest rows of the bulky tables until used pages are within `max_bytes`,
+    /// or until there is nothing bulky left to delete. Returns rows deleted.
     pub fn prune_by_size(&mut self, max_bytes: u64) -> Result<usize, StoreError> {
         let mut deleted = 0;
-        // Freed pages are reused by later writes; the file does not shrink without a VACUUM, so the
-        // size that matters is the used part: pages minus the free list.
+        // Freed pages are reused by later writes; the file does not shrink without a VACUUM.
+        // Same issue as age retention. Don't commit half a pass if the second delete fails.
         loop {
-            let free: i64 = self
-                .conn
-                .pragma_query_value(None, "freelist_count", |r| r.get(0))?;
-            let page: i64 = self
-                .conn
-                .pragma_query_value(None, "page_size", |r| r.get(0))?;
-            let used = self.size_bytes()?.saturating_sub((free * page) as u64);
-            if used <= max_bytes {
+            if self.used_bytes()? <= max_bytes {
                 return Ok(deleted);
             }
+            let tx = self.conn.transaction()?;
             let mut pass = 0;
             for (table, col) in [("telemetry", "t_rx"), ("state", "t_utc")] {
                 let n: i64 =
-                    self.conn
-                        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+                    tx.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
                 let k = ((n as f64 * SIZE_PRUNE_FRACTION).ceil() as i64)
                     .max(1)
                     .min(n);
                 if k > 0 {
-                    pass += self.conn.execute(&format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} ORDER BY {col} LIMIT ?)"), [k])?;
+                    pass += tx.execute(&format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} ORDER BY {col}, rowid LIMIT ?)"), [k])?;
                 }
             }
+            tx.commit()?;
             if pass == 0 {
                 return Ok(deleted);
             }
@@ -755,15 +787,44 @@ fn run_writer(
             && let Ok(now) = Utc::now()
         {
             last_retention = Some(Instant::now());
-            match (
-                store.prune_by_age(now, retention_s),
-                store.prune_by_size(max_bytes),
-            ) {
-                (Ok(a), Ok(b)) if a + b > 0 => {
-                    tracing::info!(by_age = a, by_size = b, "retention pruned rows")
-                }
-                (Err(e), _) | (_, Err(e)) => tracing::error!(error = %e, "retention failed"),
+            match store.prune_by_age(now, retention_s) {
+                Ok(n) if n > 0 => tracing::info!(by_age = n, "retention pruned rows"),
+                Err(e) => tracing::error!(error = %e, "age retention failed"),
                 _ => {}
+            }
+            match store.prune_by_size(max_bytes) {
+                Ok(n) if n > 0 => tracing::info!(by_size = n, "retention pruned rows"),
+                Err(e) => tracing::error!(error = %e, "size retention failed"),
+                _ => {}
+            }
+            // Ok so used pages and what's actually on disk aren't quite the same thing.
+            match (store.used_bytes(), store.size_bytes(), store.file_bytes()) {
+                (Ok(used), Ok(allocated), Ok(files)) => {
+                    tracing::debug!(
+                        used_bytes = used,
+                        allocated_bytes = allocated,
+                        file_bytes = files,
+                        target_bytes = max_bytes,
+                        "recording storage"
+                    );
+                    if used > max_bytes {
+                        tracing::warn!(
+                            used_bytes = used,
+                            target_bytes = max_bytes,
+                            "recording size target not met"
+                        );
+                    }
+                    if files > max_bytes {
+                        tracing::warn!(
+                            file_bytes = files,
+                            target_bytes = max_bytes,
+                            "recording files exceed size target; includes WAL and reusable pages"
+                        );
+                    }
+                }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    tracing::error!(error = %e, "recording storage measurement failed")
+                }
             }
         }
         if closed {
@@ -1025,6 +1086,54 @@ mod tests {
         assert_eq!(s.prune_by_age(Utc(100.0), 10.0).unwrap(), 2);
         assert_eq!(s.count("state").unwrap(), 0);
         assert_eq!(s.count("telemetry").unwrap(), 0);
+    }
+
+    #[test]
+    fn size_retention_rolls_back_a_failed_pass() {
+        let (_d, mut s) = store();
+        s.write(&[state(1.0), tel(1.0, Some(1.0), None)]).unwrap();
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER refuse_state_delete BEFORE DELETE ON state
+                 BEGIN SELECT RAISE(ABORT, 'no'); END;",
+            )
+            .unwrap();
+        assert!(s.prune_by_size(0).is_err());
+        assert_eq!(s.count("telemetry").unwrap(), 1);
+        assert_eq!(s.count("state").unwrap(), 1);
+        s.conn
+            .execute_batch("DROP TRIGGER refuse_state_delete")
+            .unwrap();
+        assert_eq!(s.prune_by_size(0).unwrap(), 2);
+        assert_eq!(s.count("telemetry").unwrap(), 0);
+        assert_eq!(s.count("state").unwrap(), 0);
+        // Even an empty database needs its own schema pages.
+        assert!(s.used_bytes().unwrap() > 0);
+    }
+
+    #[test]
+    fn size_usage_distinguishes_allocated_pages_and_files() {
+        let (_d, mut s) = store();
+        let payload = "x".repeat(1024);
+        let rows: Vec<Record> = (0..1000)
+            .map(|i| tel(f64::from(i), None, Some(&payload)))
+            .collect();
+        s.write(&rows).unwrap();
+        let allocated = s.size_bytes().unwrap();
+        let used_before = s.used_bytes().unwrap();
+        assert!(used_before <= allocated);
+        s.prune_by_size(0).unwrap();
+        assert_eq!(s.size_bytes().unwrap(), allocated);
+        assert!(s.used_bytes().unwrap() < used_before);
+        let mut expected = std::fs::metadata(s.path()).unwrap().len();
+        for suffix in ["-wal", "-shm"] {
+            let mut name = s.path().as_os_str().to_owned();
+            name.push(suffix);
+            if let Ok(meta) = std::fs::metadata(Path::new(&name)) {
+                expected += meta.len();
+            }
+        }
+        assert_eq!(s.file_bytes().unwrap(), expected);
     }
 
     #[test]
