@@ -158,6 +158,8 @@ pub struct Model {
     replay_store: Option<mctl_store::Store>,
     replay_tel: HashMap<String, (Option<String>, Utc)>,
     replay_tel_t: f64,
+    replay_tel_failed: bool,
+    replay_tel_attempt_wall: Option<Utc>,
     replay_newest_rx: Option<Utc>,
     plans: HashMap<String, PlanState>,
     plan_job_counter: u64,
@@ -396,6 +398,8 @@ impl Model {
             replay_store: None,
             replay_tel: HashMap::new(),
             replay_tel_t: f64::NEG_INFINITY,
+            replay_tel_failed: false,
+            replay_tel_attempt_wall: None,
             replay_newest_rx: None,
             plans: HashMap::new(),
             plan_job_counter: 0,
@@ -531,20 +535,31 @@ impl Model {
         let store = mctl_store::Store::open_readonly(&path).map_err(|e| e.to_string())?;
         let mut span: Option<(Utc, Utc)> = None;
         for v in &self.vehicles {
-            if let Some((a, b)) = store.state_span(&v.def.id).map_err(|e| e.to_string())? {
-                span = Some(span.map_or((a, b), |(x, y)| (Utc(x.0.min(a.0)), Utc(y.0.max(b.0)))));
+            for source in &v.def.sources {
+                if let Some((a, b)) = store
+                    .replay_span(&v.def.id, source.label())
+                    .map_err(|e| e.to_string())?
+                {
+                    span = Some(span.map_or((a, b), |(x, y)| {
+                        (Utc(x.0.min(a.0)), Utc(y.0.max(b.0)))
+                    }));
+                }
             }
         }
-        let span = span.ok_or("the recording has no vehicle states yet")?;
+        let span = span.ok_or("the recording has no replayable vehicle states yet")?;
         self.replay_store = Some(store);
         self.replay_tel_t = f64::NEG_INFINITY;
+        self.replay_tel_failed = false;
+        self.replay_tel_attempt_wall = None;
+        self.replay_tel.clear();
+        self.replay_newest_rx = None;
         clock.set_replay_span(Some(span));
         Ok(())
     }
 
     /// Load what the recording says at `t`: each vehicle's state (first source in priority order that
     /// has one) and the telemetry values in force. Re-queries telemetry at most once per
-    /// `REPLAY_TELEMETRY_REFRESH_S` of clock time.
+    /// `REPLAY_TELEMETRY_REFRESH_S` of forward clock time, immediately on a backwards seek.
     fn refresh_replay(&mut self, t: Utc, wall: Utc) {
         let Some(store) = &self.replay_store else {
             return;
@@ -563,7 +578,17 @@ impl Model {
                 }
             }
         }
-        if (t.0 - self.replay_tel_t).abs() >= REPLAY_TELEMETRY_REFRESH_S {
+        // Cache was OK going forwards, but a short backwards seek could show future telemetry.
+        let retry_due = self.replay_tel_failed
+            && self.replay_tel_attempt_wall.is_none_or(|last| {
+                wall.0 < last.0 || wall.minus(last) >= REPLAY_TELEMETRY_REFRESH_S
+            });
+        if t.0 < self.replay_tel_t
+            || t.0 - self.replay_tel_t >= REPLAY_TELEMETRY_REFRESH_S
+            || retry_due
+        {
+            self.replay_tel_t = t.0;
+            self.replay_tel_attempt_wall = Some(wall);
             match store.telemetry_at(t, REPLAY_TELEMETRY_WINDOW_S) {
                 Ok(rows) => {
                     self.replay_newest_rx =
@@ -574,9 +599,15 @@ impl Model {
                             (id, (text.or_else(|| value.map(|v| v.to_string())), rx))
                         })
                         .collect();
-                    self.replay_tel_t = t.0;
+                    self.replay_tel_failed = false;
                 }
-                Err(e) => failures.push(e.to_string()),
+                Err(e) => {
+                    // Don't leave the old values up if the read failed.
+                    self.replay_tel.clear();
+                    self.replay_newest_rx = None;
+                    self.replay_tel_failed = true;
+                    failures.push(e.to_string());
+                }
             }
         }
         for f in failures {
@@ -2762,6 +2793,14 @@ mod tests {
             "age is relative to the replay time"
         );
         assert!(!tel.signal_lost());
+        let w = m.world_at(t0.plus(2.2), view, t0);
+        assert_eq!(
+            w.telemetry.unwrap().get("USLAB000058").unwrap().value,
+            Some(741.5)
+        );
+        // Less than a second backwards, but now before the sample arrived.
+        let w = m.world_at(t0.plus(1.9), view, t0);
+        assert!(w.telemetry.unwrap().get("USLAB000058").is_none());
         // A minute later the recording ends; the arbiter's sources answer, labelled SIM, not REC.
         let w = m.world_at(t0.plus(60.0), view, t0);
         assert_ne!(

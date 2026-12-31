@@ -290,7 +290,22 @@ impl Store {
         Ok(lo.zip(hi).map(|(a, b)| (Utc(a), Utc(b))))
     }
 
-    /// The recorded state of `vehicle` from `source` at `t`, linearly interpolated between the two
+    /// Replay only uses configured sources and the stored GCRF frame.
+    pub fn replay_span(&self, vehicle: &str, source: &str) -> Result<Option<(Utc, Utc)>, StoreError> {
+        let (lo, hi): (Option<f64>, Option<f64>) = self.conn.query_row(
+            "SELECT min(t_utc), max(t_utc) FROM state
+             WHERE vehicle = ?1 AND source = ?2 AND frame = 'GCRF'
+             AND rx IS NOT NULL AND ry IS NOT NULL AND rz IS NOT NULL
+             AND vx IS NOT NULL AND vy IS NOT NULL AND vz IS NOT NULL",
+            params![vehicle, source],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(lo.zip(hi)
+            .filter(|(a, b)| a.is_finite() && b.is_finite())
+            .map(|(a, b)| (Utc(a), Utc(b))))
+    }
+
+    /// The recorded GCRF state of `vehicle` from `source` at `t`, interpolated between the two
     /// samples that bracket it. `None` when the recording has a gap there (neighbours more than
     /// `max_gap_s` apart, or on one side only): replay never invents a state across a gap.
     pub fn state_at(
@@ -300,39 +315,67 @@ impl Store {
         t: Utc,
         max_gap_s: f64,
     ) -> Result<Option<PosVel>, StoreError> {
-        let one = |sql: &str| -> Result<Option<(f64, [f64; 6])>, StoreError> {
-            Ok(self
-                .conn
-                .query_row(sql, params![vehicle, source, t.0], |r| {
-                    Ok((
-                        r.get::<_, f64>(0)?,
-                        [
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ],
-                    ))
-                })
-                .optional()?)
-        };
-        let before = one(
-            "SELECT t_utc, rx, ry, rz, vx, vy, vz FROM state WHERE vehicle = ?1 AND source = ?2 AND t_utc <= ?3 ORDER BY t_utc DESC LIMIT 1",
-        )?;
-        let after = one(
-            "SELECT t_utc, rx, ry, rz, vx, vy, vz FROM state WHERE vehicle = ?1 AND source = ?2 AND t_utc >= ?3 ORDER BY t_utc ASC LIMIT 1",
-        )?;
-        let (Some((ta, a)), Some((tb, b))) = (before, after) else {
+        if !t.0.is_finite() || !max_gap_s.is_finite() || max_gap_s < 0.0 {
+            return Ok(None);
+        }
+        // One read snapshot. Don't stitch together samples from two different commits.
+        // Same timestamp? last row wins, both sides.
+        let pair = self
+            .conn
+            .query_row(
+                "WITH before AS (
+                    SELECT t_utc, frame, rx, ry, rz, vx, vy, vz FROM state
+                    WHERE vehicle = ?1 AND source = ?2 AND t_utc <= ?3
+                    ORDER BY t_utc DESC, rowid DESC LIMIT 1
+                 ), after AS (
+                    SELECT t_utc, frame, rx, ry, rz, vx, vy, vz FROM state
+                    WHERE vehicle = ?1 AND source = ?2 AND t_utc >= ?3
+                    ORDER BY t_utc ASC, rowid DESC LIMIT 1
+                 )
+                 SELECT before.*, after.* FROM before CROSS JOIN after",
+                params![vehicle, source, t.0],
+                |row| {
+                    let point = |i: usize| -> rusqlite::Result<(f64, String, [f64; 6])> {
+                        Ok((
+                            row.get(i)?,
+                            row.get(i + 1)?,
+                            [
+                                row.get(i + 2)?,
+                                row.get(i + 3)?,
+                                row.get(i + 4)?,
+                                row.get(i + 5)?,
+                                row.get(i + 6)?,
+                                row.get(i + 7)?,
+                            ],
+                        ))
+                    };
+                    Ok((point(0)?, point(8)?))
+                },
+            )
+            .optional()?;
+        let Some(((ta, frame_a, a), (tb, frame_b, b))) = pair else {
             return Ok(None);
         };
-        if tb - ta > max_gap_s || t.0 - ta > max_gap_s || tb - t.0 > max_gap_s {
+        // GCRF only here. Could transform other frames later with the right orientation data.
+        if frame_a != "GCRF"
+            || frame_b != "GCRF"
+            || !ta.is_finite()
+            || !tb.is_finite()
+            || a.iter().chain(b.iter()).any(|v| !v.is_finite())
+            || tb - ta > max_gap_s
+            || t.0 - ta > max_gap_s
+            || tb - t.0 > max_gap_s
+        {
             return Ok(None);
         }
         let f = if tb > ta { (t.0 - ta) / (tb - ta) } else { 0.0 };
         let l = |i: usize| a[i] + (b[i] - a[i]) * f;
-        Ok(Some(([l(0), l(1), l(2)], [l(3), l(4), l(5)])))
+        let r = [l(0), l(1), l(2)];
+        let v = [l(3), l(4), l(5)];
+        if r.iter().chain(v.iter()).any(|x| !x.is_finite()) {
+            return Ok(None);
+        }
+        Ok(Some((r, v)))
     }
 
     /// The latest recorded value of every telemetry item at or before `t`, not older than `window_s`:
@@ -343,8 +386,15 @@ impl Store {
         t: Utc,
         window_s: f64,
     ) -> Result<Vec<(String, Option<f64>, Option<String>, Utc)>, StoreError> {
+        if !t.0.is_finite() || !window_s.is_finite() || window_s <= 0.0 {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(
-            "SELECT item_id, value_real, value_text, max(t_rx) FROM telemetry WHERE t_rx <= ?1 AND t_rx > ?2 GROUP BY item_id",
+            "SELECT item_id, value_real, value_text, t_rx FROM (
+                SELECT item_id, value_real, value_text, t_rx,
+                       row_number() OVER (PARTITION BY item_id ORDER BY t_rx DESC, rowid DESC) AS rn
+                FROM telemetry WHERE t_rx <= ?1 AND t_rx > ?2
+             ) WHERE rn = 1 ORDER BY item_id",
         )?;
         let rows = stmt.query_map(params![t.0, t.0 - window_s], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, Utc(r.get(3)?)))
@@ -1583,6 +1633,63 @@ mod tests {
         drop(Store::open(&p).unwrap());
         let ro = Store::open_readonly(&p).unwrap();
         assert_eq!(ro.count("state").unwrap(), 0);
+    }
+
+    #[test]
+    fn replay_rejects_wrong_frames_and_resolves_timestamp_ties() {
+        let (_d, mut s) = store();
+        let sample = |t, x, frame| Record::State {
+            vehicle: "iss".into(),
+            source: "OEM".into(),
+            t: Utc(t),
+            frame,
+            r_km: [x, 0.0, 0.0],
+            v_km_s: [0.0; 3],
+            quality: "PRED".into(),
+        };
+        s.write(&[
+            sample(10.0, 1.0, "GCRF"),
+            sample(10.0, 2.0, "GCRF"),
+            sample(11.0, 3.0, "ITRF"),
+            sample(12.0, 4.0, "GCRF"),
+            sample(99.0, 5.0, "ITRF"),
+        ])
+        .unwrap();
+        assert_eq!(
+            s.replay_span("iss", "OEM").unwrap(),
+            Some((Utc(10.0), Utc(12.0)))
+        );
+        assert_eq!(s.replay_span("iss", "UNKNOWN").unwrap(), None);
+        let at = |t| s.state_at("iss", "OEM", Utc(t), 5.0).unwrap();
+        assert_eq!(at(10.0).unwrap().0[0], 2.0);
+        assert!(at(10.5).is_none());
+        assert!(at(11.0).is_none());
+        assert!(at(11.5).is_none());
+        assert_eq!(at(12.0).unwrap().0[0], 4.0);
+        assert!(at(f64::NAN).is_none());
+        assert!(
+            s.state_at("iss", "OEM", Utc(10.0), -1.0)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn replay_telemetry_uses_the_last_inserted_value_at_the_same_time() {
+        let (_d, mut s) = store();
+        s.write(&[
+            tel(1.0, Some(1.0), None),
+            tel(2.0, Some(2.0), None),
+            tel(2.0, None, Some("ON")),
+            tel(3.0, Some(3.0), None),
+        ])
+        .unwrap();
+        let rows = s.telemetry_at(Utc(2.0), 10.0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, None);
+        assert_eq!(rows[0].2.as_deref(), Some("ON"));
+        assert_eq!(rows[0].3, Utc(2.0));
+        assert!(s.telemetry_at(Utc(2.0), 0.0).unwrap().is_empty());
     }
 
     #[test]
