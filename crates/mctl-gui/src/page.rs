@@ -1015,6 +1015,57 @@ mod tests {
     }
 
     #[test]
+    fn recorder_status_and_health_are_displayed_separately_from_spacecraft_alarms() {
+        use mctl_core::world::{RecorderHealth, RecorderStatus, StorageHealth};
+
+        let mut w = bare_world();
+        let (g, _) = render_page(&w, None, Page::Sys, 2, 160, 45);
+        assert!(g.row_text(0).contains("REC OFF"));
+        assert!(!g.text().contains("FAILED RECORDS"));
+
+        w.recording = Some(RecorderHealth {
+            status: RecorderStatus::Degraded,
+            accepted_records: 10,
+            committed_records: 7,
+            rejected_records: 2,
+            failed_records: 3,
+            last_success_utc: Some(w.t),
+            last_batch_failed: true,
+            pending_bytes: 0,
+            memory_budget_bytes: 64 * 1_048_576,
+            storage: Some(StorageHealth {
+                sampled_at: w.t,
+                used_bytes: 2 * 1_048_576,
+                allocated_bytes: 3 * 1_048_576,
+                file_bytes: 4 * 1_048_576,
+                target_bytes: 1_048_576,
+            }),
+            retention_failed: true,
+            storage_measurement_failed: true,
+        });
+        let (g, _) = render_page(&w, None, Page::Sys, 2, 160, 45);
+        assert!(g.row_text(0).contains("REC DEG"));
+        assert!(g.row_text(0).contains("NOM"));
+        let text = g.text();
+        assert!(text.contains("FAILED RECORDS"));
+        assert!(text.contains("2.0 MiB / 1.0 MiB"));
+        assert!(text.contains("FAILED; LAST SAMPLE MAY BE STALE"));
+        assert!(text.contains("LAST WRITE UTC"));
+
+        w.recording.as_mut().unwrap().status = RecorderStatus::Unavailable;
+        let (g, _) = render_page(&w, None, Page::Sys, 2, 160, 45);
+        assert!(g.row_text(0).contains("REC FAIL"));
+        let recording = w.recording.as_mut().unwrap();
+        recording.status = RecorderStatus::Active;
+        recording.committed_records = 0;
+        let (g, _) = render_page(&w, None, Page::Sys, 2, 160, 45);
+        assert!(g.row_text(0).contains("REC RDY"));
+        w.recording.as_mut().unwrap().committed_records = 1;
+        let (g, _) = render_page(&w, None, Page::Sys, 2, 160, 45);
+        assert!(g.row_text(0).contains("REC ON"));
+    }
+
+    #[test]
     fn every_page_renders_at_every_size_without_panicking_and_keeps_header_and_footer() {
         let mut v = view(SourceStatus::Active, Health::Ok, None);
         v.telemetry = Some("isslive".into());

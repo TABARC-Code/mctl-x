@@ -133,6 +133,8 @@ pub struct Model {
     prev_conditions: HashSet<String>,
     first_wall_s: Option<f64>,
     recorder: Option<RecorderSender>,
+    // Keep looking at its health even if the engine has stopped sending records.
+    recorder_monitor: Option<RecorderSender>,
     state_period_s: f64,
     last_state_rec_s: f64,
     prev: HashMap<String, Observed>,
@@ -374,6 +376,7 @@ impl Model {
             prev_conditions: HashSet::new(),
             first_wall_s: None,
             recorder: None,
+            recorder_monitor: None,
             state_period_s,
             last_state_rec_s: f64::NEG_INFINITY,
             prev: HashMap::new(),
@@ -423,6 +426,7 @@ impl Model {
     }
 
     pub fn set_recorder(&mut self, tx: RecorderSender) {
+        self.recorder_monitor = Some(tx.clone());
         self.recorder = Some(tx);
     }
 
@@ -1803,6 +1807,7 @@ impl Model {
         World {
             telemetry,
             cw,
+            recording: self.recorder_monitor.as_ref().map(RecorderSender::health),
             observer,
             trends: self.trends_latest.clone(),
             plans: self.plans_view(),
@@ -3449,6 +3454,21 @@ mod tests {
     }
 
     #[test]
+    fn published_world_includes_recorder_health_when_started() {
+        let mut m = model();
+        let t = t_in_oem();
+        assert!(m.world(t).recording.is_none());
+        let (tx, _rx) = RecorderSender::bounded(1);
+        m.set_recorder(tx);
+        m.record(Record::log_event(t, None, "log", "first"));
+        m.record(Record::log_event(t, None, "log", "second"));
+        let health = m.world(t).recording.unwrap();
+        assert_eq!(health.status, mctl_store::RecorderStatus::Degraded);
+        assert!(health.rejected_records >= 1);
+        assert_eq!(health.accepted_records, 1);
+    }
+
+    #[test]
     fn a_stopped_recorder_is_dropped_without_disturbing_the_engine() {
         let mut m = model();
         let (tx, rx) = RecorderSender::bounded(4_000);
@@ -3465,7 +3485,12 @@ mod tests {
             rx: Utc(2.0),
         });
         let t = t_in_oem();
-        assert!(m.world(t).seq > 0, "still publishing");
+        let world = m.world(t);
+        assert!(world.seq > 0, "still publishing");
+        assert_eq!(
+            world.recording.unwrap().status,
+            mctl_store::RecorderStatus::Unavailable
+        );
     }
 
     #[test]

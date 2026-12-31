@@ -460,6 +460,40 @@ impl CwView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecorderStatus {
+    Active,
+    Degraded,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StorageHealth {
+    pub sampled_at: Utc,
+    pub used_bytes: u64,
+    pub allocated_bytes: u64,
+    pub file_bytes: u64,
+    pub target_bytes: u64,
+}
+
+/// Session counters, not row counts (a successful batch can deduplicate element sets).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecorderHealth {
+    pub status: RecorderStatus,
+    pub accepted_records: u64,
+    pub committed_records: u64,
+    pub rejected_records: u64,
+    pub failed_records: u64,
+    pub last_success_utc: Option<Utc>,
+    pub last_batch_failed: bool,
+    /// Approximate retained memory, including the writer's current batch.
+    pub pending_bytes: usize,
+    pub memory_budget_bytes: usize,
+    pub storage: Option<StorageHealth>,
+    pub retention_failed: bool,
+    pub storage_measurement_failed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct World {
     pub t: Utc,
@@ -472,6 +506,8 @@ pub struct World {
     /// ISSLIVE telemetry, present only when a configured vehicle uses it.
     pub telemetry: Option<TelemetryView>,
     pub cw: CwView,
+    /// Recorder health is wall-clock/session data, even when the mission clock is in replay.
+    pub recording: Option<RecorderHealth>,
     pub observer: ObserverView,
     /// Latest trend computation requested by the UI.
     pub trends: Option<Arc<TrendSet>>,
@@ -495,6 +531,7 @@ impl World {
             },
             telemetry: None,
             cw: CwView::default(),
+            recording: None,
             trends: None,
             plans: Vec::new(),
             prox: Vec::new(),

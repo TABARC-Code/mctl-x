@@ -3,7 +3,9 @@
 
 use mctl_core::cw::{CwState, Severity};
 use mctl_core::time::{Utc, fmt_dur};
-use mctl_core::world::{ClockMode, EopView, SourceStatus, SourceView};
+use mctl_core::world::{
+    ClockMode, EopView, RecorderHealth, RecorderStatus, SourceStatus, SourceView,
+};
 
 use crate::commands::COMMANDS;
 use crate::grid::{CellRect, Grid, Limit, Role, Style};
@@ -64,7 +66,19 @@ fn sub_title(inp: &PageInput<'_>) -> String {
     }
 }
 
-/// Row 0: vehicle, page, GMT, MET, clock, source and age, and the master annunciator.
+fn recorder_indicator(health: Option<&RecorderHealth>) -> (&'static str, Style) {
+    match health.map(|h| h.status) {
+        None => (" REC OFF ", Style::new(Role::Dim)),
+        Some(RecorderStatus::Active) if health.is_some_and(|h| h.committed_records == 0) => {
+            (" REC RDY ", Style::new(Role::Info))
+        }
+        Some(RecorderStatus::Active) => (" REC ON ", Style::new(Role::Nominal)),
+        Some(RecorderStatus::Degraded) => (" REC DEG ", Style::limit(Limit::Caution)),
+        Some(RecorderStatus::Unavailable) => (" REC FAIL ", Style::limit(Limit::Warning)),
+    }
+}
+
+/// Row 0: vehicle, page, GMT, MET, clock, source and age, recorder and master annunciator.
 fn header(grid: &mut Grid, inp: &PageInput<'_>) {
     let cols = grid.cols;
     let (bright, _dim) = (Style::new(Role::Bright), Style::new(Role::Dim));
@@ -101,7 +115,12 @@ fn header(grid: &mut Grid, inp: &PageInput<'_>) {
         (Some(Severity::Stale), _) => " STALE ",
         (None, _) => " NOM ",
     };
-    let budget = cols.saturating_sub(annunciator.len() + 1);
+    let ann_col = cols.saturating_sub(annunciator.len());
+    // Keep it out of the spacecraft C&W indicators. Different problem entirely.
+    let rec = (cols >= 100).then(|| recorder_indicator(inp.world.recording.as_ref()));
+    let budget = rec.map_or(ann_col.saturating_sub(1), |(label, _)| {
+        ann_col.saturating_sub(label.len() + 1)
+    });
     let (clock, clock_style) = clock_text(inp);
     let before = format!(
         " {name}{norad} | {} | GMT {} | MET {met} | ",
@@ -119,8 +138,11 @@ fn header(grid: &mut Grid, inp: &PageInput<'_>) {
         grid.put(col, 0, &t, style);
         col += t.chars().count();
     }
+    if let Some((label, style)) = rec {
+        grid.put(budget, 0, label, style);
+    }
     grid.put(
-        budget + 1,
+        ann_col,
         0,
         annunciator,
         severity.map_or(Style::new(Role::Nominal), |s| Style::limit(limit_of(s))),
@@ -1585,7 +1607,103 @@ fn sys_settings(grid: &mut Grid, inp: &PageInput<'_>) -> Layout {
         l.put(18, v, Style::new(Role::Fg));
         l.row += 1;
     }
+    recording_settings(&mut l, inp.world.recording.as_ref());
     Layout::default()
+}
+
+fn recording_settings(l: &mut Lines<'_>, health: Option<&RecorderHealth>) {
+    let (label, style) = recorder_indicator(health);
+    l.row += 1;
+    l.put(1, "RECORDING", Style::new(Role::Dim));
+    l.put(18, label.trim(), style);
+    l.row += 1;
+    let Some(h) = health else {
+        return;
+    };
+    let mib = |n: u64| format!("{:.1} MiB", n as f64 / 1_048_576.0);
+    let warning = |bad| {
+        if bad {
+            Style::limit(Limit::Caution)
+        } else {
+            Style::new(Role::Fg)
+        }
+    };
+    let mut row = |key: &str, value: &str, style: Style| {
+        l.put(1, key, Style::new(Role::Dim));
+        l.put(18, value, style);
+        l.row += 1;
+    };
+    row("ACCEPTED", &h.accepted_records.to_string(), warning(false));
+    row("COMMITTED", &h.committed_records.to_string(), warning(false));
+    row(
+        "REJECTED",
+        &h.rejected_records.to_string(),
+        warning(h.rejected_records > 0),
+    );
+    row(
+        "FAILED RECORDS",
+        &h.failed_records.to_string(),
+        warning(h.failed_records > 0),
+    );
+    row(
+        "REC MEMORY",
+        &format!(
+            "{} / {}",
+            mib(h.pending_bytes as u64),
+            mib(h.memory_budget_bytes as u64)
+        ),
+        warning(false),
+    );
+    row(
+        "LAST WRITE UTC",
+        &h.last_success_utc.map_or("NO DATA".into(), |t| t.gmt_doy()),
+        warning(h.last_batch_failed),
+    );
+    row(
+        "LAST BATCH",
+        if h.last_batch_failed {
+            "FAILED"
+        } else if h.committed_records > 0 {
+            "OK"
+        } else {
+            "NO DATA"
+        },
+        warning(h.last_batch_failed),
+    );
+    row(
+        "RETENTION",
+        if h.retention_failed {
+            "FAILED"
+        } else if h.storage.is_some() {
+            "OK"
+        } else {
+            "NO DATA"
+        },
+        warning(h.retention_failed),
+    );
+    if let Some(s) = h.storage {
+        row(
+            "DB USED / TARGET",
+            &format!("{} / {}", mib(s.used_bytes), mib(s.target_bytes)),
+            warning(s.used_bytes > s.target_bytes),
+        );
+        row("DB ALLOCATED", &mib(s.allocated_bytes), warning(false));
+        row(
+            "DB FILES",
+            &mib(s.file_bytes),
+            warning(s.file_bytes > s.target_bytes),
+        );
+        row(
+            "SAMPLED UTC",
+            &s.sampled_at.gmt_doy(),
+            warning(h.storage_measurement_failed),
+        );
+    } else {
+        row("DB USAGE", "NO DATA", warning(h.storage_measurement_failed));
+    }
+    if h.storage_measurement_failed {
+        row("DB MEASUREMENT", "FAILED; LAST SAMPLE MAY BE STALE", warning(true));
+    }
 }
 
 /// What each greyed page will contain.
