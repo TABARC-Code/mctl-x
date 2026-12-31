@@ -105,9 +105,7 @@ impl Record {
                 source,
                 quality,
                 ..
-            } => {
-                vehicle.capacity() + source.capacity() + quality.capacity()
-            }
+            } => vehicle.capacity() + source.capacity() + quality.capacity(),
             Self::Telemetry { item_id, text, .. } => {
                 item_id.capacity() + text.as_ref().map_or(0, String::capacity)
             }
@@ -116,9 +114,7 @@ impl Record {
                 source,
                 blob,
                 ..
-            } => {
-                vehicle.capacity() + source.capacity() + blob.capacity()
-            }
+            } => vehicle.capacity() + source.capacity() + blob.capacity(),
             Self::Event {
                 vehicle,
                 kind,
@@ -132,9 +128,7 @@ impl Record {
                 from_state,
                 to_state,
                 ..
-            } => {
-                rule.capacity() + from_state.capacity() + to_state.capacity()
-            }
+            } => rule.capacity() + from_state.capacity() + to_state.capacity(),
         };
         std::mem::size_of::<PendingRecord>() + strings
     }
@@ -416,6 +410,8 @@ impl Store {
     pub fn prune_by_age(&mut self, now: Utc, max_age_s: f64) -> Result<usize, StoreError> {
         let cut = now.0 - max_age_s;
         let cut_elements = now.0 - 2.0 * max_age_s;
+        // Don't leave half the age retention applied if a later table fails.
+        let tx = self.conn.transaction()?;
         let mut n = 0;
         for (table, col, cut) in [
             ("state", "t_utc", cut),
@@ -424,10 +420,9 @@ impl Store {
             ("cw_log", "t_utc", cut),
             ("elements", "fetched_at", cut_elements),
         ] {
-            n += self
-                .conn
-                .execute(&format!("DELETE FROM {table} WHERE {col} < ?"), [cut])?;
+            n += tx.execute(&format!("DELETE FROM {table} WHERE {col} < ?"), [cut])?;
         }
+        tx.commit()?;
         Ok(n)
     }
 
@@ -742,15 +737,17 @@ fn run_writer(
             || last_commit.elapsed().as_secs_f64() >= COMMIT_EVERY_S
         {
             if !buf.is_empty() {
-                if let Err(e) = retry_busy(|| store.write_records(buf.iter().map(|p| &p.record)))
-                {
+                if let Err(e) = retry_busy(|| store.write_records(buf.iter().map(|p| &p.record))) {
                     tracing::error!(error = %e, dropped = buf.len(), "recording failed; these records are lost");
                 }
                 buf.clear();
             }
             let lost = dropped.swap(0, Ordering::Relaxed);
             if lost > 0 {
-                tracing::warn!(dropped = lost, "recording queue or memory limit reached; records lost");
+                tracing::warn!(
+                    dropped = lost,
+                    "recording queue or memory limit reached; records lost"
+                );
             }
             last_commit = Instant::now();
         }
@@ -877,7 +874,10 @@ mod tests {
             tx.execute_batch(SCHEMA).unwrap();
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .unwrap();
-            assert!(tx.execute_batch("CREATE TABLE state (duplicate INTEGER);").is_err());
+            assert!(
+                tx.execute_batch("CREATE TABLE state (duplicate INTEGER);")
+                    .is_err()
+            );
             // No commit.
         }
         assert!(!Store::has_tables(&conn).unwrap());
@@ -1009,6 +1009,25 @@ mod tests {
     }
 
     #[test]
+    fn age_retention_rolls_back_if_a_later_table_cannot_be_pruned() {
+        let (_d, mut s) = store();
+        s.write(&[state(1.0), tel(1.0, Some(1.0), None)]).unwrap();
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER reject_expiry BEFORE DELETE ON telemetry
+             BEGIN SELECT RAISE(ABORT, 'fixture blocked'); END;",
+            )
+            .unwrap();
+        assert!(s.prune_by_age(Utc(100.0), 10.0).is_err());
+        assert_eq!(s.count("state").unwrap(), 1);
+        assert_eq!(s.count("telemetry").unwrap(), 1);
+        s.conn.execute_batch("DROP TRIGGER reject_expiry").unwrap();
+        assert_eq!(s.prune_by_age(Utc(100.0), 10.0).unwrap(), 2);
+        assert_eq!(s.count("state").unwrap(), 0);
+        assert_eq!(s.count("telemetry").unwrap(), 0);
+    }
+
+    #[test]
     fn size_retention_removes_the_oldest_bulky_rows_first() {
         let (_d, mut s) = store();
         let rows: Vec<Record> = (0..20_000)
@@ -1134,21 +1153,25 @@ mod tests {
         locker.execute_batch("BEGIN IMMEDIATE").unwrap();
         s.conn.busy_timeout(Duration::ZERO).unwrap();
         let mut attempts = 0;
-        assert!(retry_busy(|| {
-            attempts += 1;
-            s.write(&[state(1.0)])
-        })
-        .is_err());
+        assert!(
+            retry_busy(|| {
+                attempts += 1;
+                s.write(&[state(1.0)])
+            })
+            .is_err()
+        );
         assert_eq!(attempts, 2);
         locker.execute_batch("ROLLBACK").unwrap();
         assert_eq!(s.count("state").unwrap(), 0);
         s.conn.execute_batch("DROP TABLE state").unwrap();
         attempts = 0;
-        assert!(retry_busy(|| {
-            attempts += 1;
-            s.write(&[state(1.0)])
-        })
-        .is_err());
+        assert!(
+            retry_busy(|| {
+                attempts += 1;
+                s.write(&[state(1.0)])
+            })
+            .is_err()
+        );
         assert_eq!(attempts, 1);
     }
 
