@@ -26,7 +26,7 @@ use mctl_core::schedule::{FieldRequest, FieldState, FieldView, Ops};
 use mctl_core::state::{Elements, Geodetic, Quality, SourceKind, State};
 use mctl_core::time::{EopTable, Utc};
 use mctl_core::world::{
-    ClockView, CwRuleView, CwView, DeepView, EopView, HISTORY_LEN, HISTORY_PERIOD_S, Health,
+    ClockMode, ClockView, CwRuleView, CwView, DeepView, EopView, HISTORY_LEN, HISTORY_PERIOD_S, Health,
     LogEntry, LookView, ObserverView, PassSet, Residual, SiteView, Solution, SourceStatus,
     SourceView, TelemetryItem, TelemetryView, Track, TrackPoint, VehicleView, World,
 };
@@ -111,6 +111,32 @@ struct VehicleModel {
     track: Option<(Utc, SourceKind, Arc<Track>)>,
 }
 
+// Separate alarm and observation history for the display, not the incoming feed.
+struct DisplayState {
+    cw_rules: Vec<(RuleDef, Tracker)>,
+    latch: Latch,
+    prev_conditions: HashSet<String>,
+    first_wall_s: Option<f64>,
+    prev: HashMap<String, Observed>,
+    prev_eop_loaded: Option<bool>,
+}
+
+impl DisplayState {
+    fn new(rules: &[RuleDef]) -> Self {
+        Self {
+            cw_rules: rules
+                .iter()
+                .map(|r| (r.clone(), Tracker::default()))
+                .collect(),
+            latch: Latch::default(),
+            prev_conditions: HashSet::new(),
+            first_wall_s: None,
+            prev: HashMap::new(),
+            prev_eop_loaded: None,
+        }
+    }
+}
+
 /// All engine state, separate from threading so it can be tested with fixtures.
 pub struct Model {
     cfg: Config,
@@ -128,17 +154,14 @@ pub struct Model {
     history: HashMap<String, VecDeque<f32>>,
     history_view: HashMap<String, Arc<[f32]>>,
     history_last: f64,
-    cw_rules: Vec<(RuleDef, Tracker)>,
-    latch: Latch,
-    prev_conditions: HashSet<String>,
-    first_wall_s: Option<f64>,
+    display_mode: ClockMode,
+    display: DisplayState,
+    saved_live_display: Option<DisplayState>,
     recorder: Option<RecorderSender>,
     // Keep looking at its health even if the engine has stopped sending records.
     recorder_monitor: Option<RecorderSender>,
     state_period_s: f64,
     last_state_rec_s: f64,
-    prev: HashMap<String, Observed>,
-    prev_eop_loaded: Option<bool>,
     sites: Vec<(Site, String)>,
     active_site: usize,
     /// The user picked or added a site, so a late location lookup must not replace it.
@@ -352,11 +375,7 @@ impl Model {
                 track: None,
             })
             .collect();
-        let cw_rules = cfg
-            .rules
-            .iter()
-            .map(|r| (r.clone(), Tracker::default()))
-            .collect();
+        let display = DisplayState::new(&cfg.rules);
         let state_period_s = 1.0 / cfg.store.state_hz;
         let (sites, active_site) = initial_sites(&cfg);
         Self {
@@ -373,16 +392,13 @@ impl Model {
             history: HashMap::new(),
             history_view: HashMap::new(),
             history_last: f64::NEG_INFINITY,
-            cw_rules,
-            latch: Latch::default(),
-            prev_conditions: HashSet::new(),
-            first_wall_s: None,
+            display_mode: ClockMode::Live,
+            display,
+            saved_live_display: None,
             recorder: None,
             recorder_monitor: None,
             state_period_s,
             last_state_rec_s: f64::NEG_INFINITY,
-            prev: HashMap::new(),
-            prev_eop_loaded: None,
             sites,
             active_site,
             site_pinned: false,
@@ -412,10 +428,46 @@ impl Model {
     pub fn note(&mut self, at: Utc, text: impl Into<String>) {
         let text = text.into();
         self.record(Record::log_event(at, None, "log", &text));
+        self.console_note(at, text);
+    }
+
+    fn console_note(&mut self, at: Utc, text: String) {
         if self.log.len() == LOG_CAPACITY {
             self.log.pop_front();
         }
         self.log.push_back(LogEntry { at, text });
+    }
+
+    fn display_note(&mut self, at: Utc, text: impl Into<String>) {
+        let text = text.into();
+        match self.display_mode {
+            ClockMode::Live => self.note(at, text),
+            ClockMode::Sim => self.console_note(at, format!("[SIM] {text}")),
+            ClockMode::Replay => self.console_note(at, format!("[REPLAY] {text}")),
+        }
+    }
+
+    fn set_display_mode(&mut self, mode: ClockMode) {
+        if mode == self.display_mode {
+            return;
+        }
+        if self.display_mode == ClockMode::Live {
+            let mut live = std::mem::replace(&mut self.display, DisplayState::new(&self.cfg.rules));
+            // Can't count the time spent looking at replay as live alarm persistence.
+            for (_, tracker) in &mut live.cw_rules {
+                tracker.interrupt();
+            }
+            self.saved_live_display = Some(live);
+        } else if mode == ClockMode::Live {
+            // Keep the live latch. An ACK in SIM shouldn't clear a real warning.
+            self.display = self
+                .saved_live_display
+                .take()
+                .unwrap_or_else(|| DisplayState::new(&self.cfg.rules));
+        } else {
+            self.display = DisplayState::new(&self.cfg.rules);
+        }
+        self.display_mode = mode;
     }
 
     /// Offer a record without waiting for disk I/O. A closed recorder is dropped.
@@ -437,8 +489,8 @@ impl Model {
     /// Log every change since the previous snapshot: active source, feed health, source status, EOP.
     fn observe(&mut self, vehicles: &[VehicleView], eop: &EopView, wall: Utc) {
         let loaded = matches!(eop, EopView::Loaded { .. });
-        if self.prev_eop_loaded.is_some_and(|p| p != loaded) {
-            self.note(
+        if self.display.prev_eop_loaded.is_some_and(|p| p != loaded) {
+            self.display_note(
                 wall,
                 if loaded {
                     "EOP loaded"
@@ -447,7 +499,7 @@ impl Model {
                 },
             );
         }
-        self.prev_eop_loaded = Some(loaded);
+        self.display.prev_eop_loaded = Some(loaded);
         for v in vehicles {
             let now = Observed {
                 active: v.solution.as_ref().map(|s| s.source),
@@ -457,7 +509,7 @@ impl Model {
                     .map(|s| (s.kind, s.health.clone(), s.status.clone()))
                     .collect(),
             };
-            let prev = self.prev.remove(&v.id).unwrap_or_default();
+            let prev = self.display.prev.remove(&v.id).unwrap_or_default();
             let mut lines = Vec::new();
             if prev.active != now.active {
                 lines.push(match (prev.active, now.active) {
@@ -498,9 +550,9 @@ impl Model {
                 }
             }
             for l in lines {
-                self.note(wall, l);
+                self.display_note(wall, l);
             }
-            self.prev.insert(v.id.clone(), now);
+            self.display.prev.insert(v.id.clone(), now);
         }
     }
 
@@ -611,7 +663,7 @@ impl Model {
             }
         }
         for f in failures {
-            self.note(wall, format!("replay read failed: {f}"));
+            self.display_note(wall, format!("replay read failed: {f}"));
         }
     }
 
@@ -800,11 +852,11 @@ impl Model {
     /// Apply an edit to a vehicle's plan. The result is recomputed on the next snapshot.
     pub fn plan_edit(&mut self, vehicle: &str, edit: PlanCommand, wall: Utc) {
         let Some(vm) = self.vehicles.iter().find(|v| v.def.id == vehicle) else {
-            self.note(wall, format!("plan rejected: unknown vehicle {vehicle:?}"));
+            self.display_note(wall, format!("plan rejected: unknown vehicle {vehicle:?}"));
             return;
         };
         if vm.def.regime != Regime::Earth {
-            self.note(
+            self.display_note(
                 wall,
                 format!(
                     "plan rejected: the planner is for Earth-orbit vehicles, not {}",
@@ -881,9 +933,9 @@ impl Model {
                     st.def = def;
                     st.dirty = true;
                 }
-                self.note(wall, msg);
+                self.display_note(wall, msg);
             }
-            Err(e) => self.note(wall, format!("plan rejected: {e}")),
+            Err(e) => self.display_note(wall, format!("plan rejected: {e}")),
         }
     }
 
@@ -1004,7 +1056,7 @@ impl Model {
     }
 
     fn log_plan_failure(&mut self, wall: Utc, e: &str) {
-        self.note(wall, format!("plan failed: {e}"));
+        self.console_note(wall, format!("[PLAN] failed: {e}"));
     }
 
     fn plans_view(&self) -> Vec<(String, Arc<PlanView>)> {
@@ -1329,17 +1381,19 @@ impl Model {
 
     /// Acknowledge the master caution and warning latches.
     pub fn ack(&mut self, wall: Utc) {
-        let was = (self.latch.caution, self.latch.warning);
-        self.latch.ack(wall);
-        self.record(Record::CwLog {
-            t: wall,
-            rule: "MASTER".into(),
-            from_state: "LATCHED".into(),
-            to_state: "ACKNOWLEDGED".into(),
-            value: None,
-            acked_at: Some(wall),
-        });
-        self.note(
+        let was = (self.display.latch.caution, self.display.latch.warning);
+        self.display.latch.ack(wall);
+        if self.display_mode == ClockMode::Live {
+            self.record(Record::CwLog {
+                t: wall,
+                rule: "MASTER".into(),
+                from_state: "LATCHED".into(),
+                to_state: "ACKNOWLEDGED".into(),
+                value: None,
+                acked_at: Some(wall),
+            });
+        }
+        self.display_note(
             wall,
             format!(
                 "C&W acknowledged (latched: caution {}, warning {})",
@@ -1360,7 +1414,7 @@ impl Model {
         let now_s = wall.0;
         let mut views = Vec::new();
         let mut events = Vec::new();
-        for (def, tracker) in &mut self.cw_rules {
+        for (def, tracker) in &mut self.display.cw_rules {
             let (sample, value) = rule_sample(def, vehicles, telemetry);
             if let Some(tr) = tracker.update(def, now_s, sample) {
                 events.push((def.clone(), tr, value));
@@ -1379,15 +1433,17 @@ impl Model {
         }
         for (def, tr, value) in events {
             let v = value.map_or(String::new(), |v| format!(" ({v:.2} {})", def.units));
-            self.record(Record::CwLog {
-                t: wall,
-                rule: def.id.clone(),
-                from_state: tr.from.label().into(),
-                to_state: tr.to.label().into(),
-                value,
-                acked_at: None,
-            });
-            self.note(
+            if self.display_mode == ClockMode::Live {
+                self.record(Record::CwLog {
+                    t: wall,
+                    rule: def.id.clone(),
+                    from_state: tr.from.label().into(),
+                    to_state: tr.to.label().into(),
+                    value,
+                    acked_at: None,
+                });
+            }
+            self.display_note(
                 wall,
                 format!(
                     "C&W {}: {} -> {}{v}",
@@ -1401,7 +1457,7 @@ impl Model {
                 .severity()
                 .filter(|s| tr.from.severity().is_none_or(|f| *s > f));
             if let Some(s) = rose {
-                self.latch.raise(s);
+                self.display.latch.raise(s);
             }
         }
         let mut conditions: Vec<Condition> =
@@ -1409,21 +1465,21 @@ impl Model {
         for v in vehicles {
             conditions.extend(mctl_core::cw::vehicle_conditions(v, &self.cfg.limits));
         }
-        let first = *self.first_wall_s.get_or_insert(now_s);
+        let first = *self.display.first_wall_s.get_or_insert(now_s);
         if now_s - first >= CW_STARTUP_GRACE_S {
             let keys: HashSet<String> = conditions.iter().map(Condition::key).collect();
             for c in conditions
                 .iter()
-                .filter(|c| !self.prev_conditions.contains(&c.key()))
+                .filter(|c| !self.display.prev_conditions.contains(&c.key()))
             {
-                self.latch.raise(c.severity);
+                self.display.latch.raise(c.severity);
             }
-            self.prev_conditions = keys;
+            self.display.prev_conditions = keys;
         }
         CwView {
             rules: views,
             conditions,
-            latch: self.latch,
+            latch: self.display.latch,
         }
     }
 
@@ -1686,6 +1742,7 @@ impl Model {
 
     /// Build the snapshot for clock time `t`; `wall` stamps log entries.
     pub fn world_at(&mut self, t: Utc, clock: ClockView, wall: Utc) -> World {
+        self.set_display_mode(clock.mode);
         let (orientation, eop_view) = self.orientation(t);
         let stale = (
             self.cfg.sources.celestrak_gp.stale_after_s,
@@ -1825,7 +1882,7 @@ impl Model {
         for r in finished {
             match r {
                 Ok(set) => self.trends_latest = Some(Arc::new(set)),
-                Err(e) => self.note(wall, format!("trends failed: {e}")),
+                Err(e) => self.display_note(wall, format!("trends failed: {e}")),
             }
         }
         let sun = vehicles
@@ -2306,6 +2363,7 @@ impl Drop for Engine {
 /// Apply every queued command to the clock, logging the outcome.
 fn drain_commands(rx: &Receiver<Command>, clock: &mut Clock, model: &mut Model, wall_utc: Utc) {
     while let Ok(cmd) = rx.try_recv() {
+        model.set_display_mode(clock.view().mode);
         match &cmd {
             Command::Ack => {
                 model.ack(wall_utc);
@@ -2313,7 +2371,7 @@ fn drain_commands(rx: &Receiver<Command>, clock: &mut Clock, model: &mut Model, 
             }
             Command::Replay(_) => {
                 if let Err(e) = model.prepare_replay(clock) {
-                    model.note(wall_utc, format!("command rejected: {e}"));
+                    model.display_note(wall_utc, format!("command rejected: {e}"));
                     continue;
                 }
             }
@@ -2327,7 +2385,7 @@ fn drain_commands(rx: &Receiver<Command>, clock: &mut Clock, model: &mut Model, 
             }
             Command::SelectSite(n) => {
                 if let Err(e) = model.select_site(n, wall_utc) {
-                    model.note(wall_utc, format!("command rejected: {e}"));
+                    model.display_note(wall_utc, format!("command rejected: {e}"));
                 }
                 continue;
             }
@@ -2337,7 +2395,7 @@ fn drain_commands(rx: &Receiver<Command>, clock: &mut Clock, model: &mut Model, 
             }
             Command::SaveSite(n) => {
                 if let Err(e) = model.save_site(n.as_deref(), wall_utc) {
-                    model.note(wall_utc, format!("command rejected: {e}"));
+                    model.display_note(wall_utc, format!("command rejected: {e}"));
                 }
                 continue;
             }
@@ -2354,15 +2412,18 @@ fn drain_commands(rx: &Receiver<Command>, clock: &mut Clock, model: &mut Model, 
                     alt_m: *alt_m,
                 };
                 if let Err(e) = model.add_site(site, wall_utc) {
-                    model.note(wall_utc, format!("command rejected: {e}"));
+                    model.display_note(wall_utc, format!("command rejected: {e}"));
                 }
                 continue;
             }
             _ => {}
         }
         match clock.apply(&cmd, Instant::now(), wall_utc) {
-            Ok(text) => model.note(wall_utc, text),
-            Err(why) => model.note(wall_utc, format!("command rejected: {why}")),
+            Ok(text) => {
+                model.set_display_mode(clock.view().mode);
+                model.display_note(wall_utc, text);
+            }
+            Err(why) => model.display_note(wall_utc, format!("command rejected: {why}")),
         }
     }
 }
@@ -2410,7 +2471,7 @@ pub fn start(
                     Ok(wall_utc) => {
                         drain_commands(&cmd_rx, &mut clock, &mut model, wall_utc);
                         if let Some(msg) = clock.enforce_bounds(Instant::now(), wall_utc) {
-                            model.note(wall_utc, msg);
+                            model.display_note(wall_utc, msg);
                         }
                         let t = clock.now(Instant::now(), wall_utc);
                         b.publish(model.world_at(t, clock.view(), wall_utc));
@@ -3475,6 +3536,54 @@ mod tests {
             rx: t,
         });
         assert!(rx.try_iter().any(|r| matches!(r, Record::Telemetry { .. })));
+    }
+
+    #[test]
+    fn replay_and_sim_alarms_do_not_write_to_or_clear_the_live_record() {
+        let mut m = model();
+        let (tx, rx) = RecorderSender::bounded(4_000);
+        m.set_recorder(tx);
+        m.set_telemetry(vec![meta("USLAB000058")]);
+        let t = Utc::parse("2026-10-23T12:00:00").unwrap();
+        let pressure = |m: &mut Model, value: &str, at: Utc| {
+            m.apply(Event::Telemetry {
+                id: "USLAB000058".into(),
+                text: Some(value.into()),
+                rx: at,
+            });
+        };
+        pressure(&mut m, "640", t);
+        m.world(t);
+        pressure(&mut m, "640", t.plus(11.0));
+        assert!(m.world(t.plus(11.0)).cw.latch.warning);
+        let live_records: Vec<_> = rx.try_iter().collect();
+        assert!(live_records.iter().any(|r| matches!(r, Record::CwLog { .. })));
+
+        let sim = ClockView {
+            mode: ClockMode::Sim,
+            rate: 1.0,
+            paused: false,
+        };
+        let w = m.world_at(t.plus(1000.0), sim, t.plus(12.0));
+        assert!(!w.cw.latch.warning);
+        m.ack(t.plus(12.0));
+        pressure(&mut m, "749", t.plus(13.0));
+        m.world_at(t.plus(1001.0), sim, t.plus(13.0));
+
+        let replay = ClockView {
+            mode: ClockMode::Replay,
+            ..sim
+        };
+        m.world_at(t, replay, t.plus(14.0));
+        m.ack(t.plus(14.0));
+        let records: Vec<_> = rx.try_iter().collect();
+        assert_eq!(records.len(), 1, "only the genuine incoming telemetry");
+        assert!(matches!(&records[0], Record::Telemetry { value: Some(v), .. } if *v == 749.0));
+
+        let w = m.world(t.plus(15.0));
+        assert!(w.cw.latch.warning, "live warning still needs its own ACK");
+        assert!(w.log.iter().any(|e| e.text.starts_with("[SIM]")));
+        assert!(w.log.iter().any(|e| e.text.starts_with("[REPLAY]")));
     }
 
     #[test]

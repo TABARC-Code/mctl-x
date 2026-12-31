@@ -231,6 +231,11 @@ impl Default for Tracker {
 }
 
 impl Tracker {
+    /// Break an unfinished persistence interval without clearing the current alarm level.
+    pub fn interrupt(&mut self) {
+        self.pending = None;
+    }
+
     pub fn state(&self) -> CwState {
         self.state
     }
@@ -598,6 +603,20 @@ mod tests {
                 CwState::Caution
             ]
         );
+    }
+
+    #[test]
+    fn interrupt_restarts_persistence_without_clearing_an_existing_level() {
+        let d = rule(Direction::Above, Some(10.0), Some(20.0), 0.0, 5.0);
+        let mut t = Tracker::default();
+        assert_eq!(run(&mut t, &d, &[(0.0, 11.0)]), vec![CwState::Nom]);
+        t.interrupt();
+        assert_eq!(
+            run(&mut t, &d, &[(100.0, 11.0), (105.0, 11.0)]),
+            vec![CwState::Nom, CwState::Caution]
+        );
+        t.interrupt();
+        assert_eq!(t.state(), CwState::Caution);
     }
 
     #[test]
