@@ -5,7 +5,9 @@
 //! Replay (FR-63) reads this schema and arrives with the sim milestone.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,8 @@ pub const SCHEMA_VERSION: i64 = 1;
 const COMMIT_EVERY_S: f64 = 1.0;
 /// Records per transaction at most.
 const COMMIT_MAX_RECORDS: usize = 2_000;
+// Two batches in the queue for now. Look at a byte limit as well, some of the raw blobs are big.
+const RECORD_QUEUE_CAPACITY: usize = 4_000;
 /// How often retention runs while recording, seconds.
 const RETENTION_EVERY_S: f64 = 3_600.0;
 /// Fraction of the oldest rows deleted per pass when the file is over its size limit.
@@ -481,10 +485,55 @@ CREATE TABLE cw_log (t_utc REAL NOT NULL, rule TEXT NOT NULL, from_state TEXT NO
 CREATE INDEX cw_log_t ON cw_log (t_utc);
 ";
 
+/// A record that could not be accepted without waiting for the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordSendError {
+    Full,
+    Closed,
+}
+
+/// Clones share the same bounded queue and can all be closed by the recorder.
+#[derive(Clone)]
+pub struct RecorderSender {
+    tx: Arc<Mutex<Option<SyncSender<Record>>>>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl RecorderSender {
+    pub fn bounded(capacity: usize) -> (Self, Receiver<Record>) {
+        let (tx, rx) = sync_channel(capacity);
+        (
+            Self {
+                tx: Arc::new(Mutex::new(Some(tx))),
+                dropped: Arc::new(AtomicU64::new(0)),
+            },
+            rx,
+        )
+    }
+
+    /// Offer one record without waiting for capacity. A full queue drops the new arrival.
+    pub fn try_send(&self, record: Record) -> Result<(), RecordSendError> {
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = guard.as_ref().ok_or(RecordSendError::Closed)?;
+        match tx.try_send(record) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                Err(RecordSendError::Full)
+            }
+            Err(TrySendError::Disconnected(_)) => Err(RecordSendError::Closed),
+        }
+    }
+
+    fn close(&self) {
+        let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
 /// Handle to the writer thread. Dropping it flushes and stops the thread.
 pub struct Recorder {
     path: PathBuf,
-    tx: Option<Sender<Record>>,
+    tx: RecorderSender,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -492,14 +541,15 @@ impl Recorder {
     /// Start the writer thread. `retention_s` and `max_bytes` are applied at start and hourly.
     pub fn start(mut store: Store, retention_s: f64, max_bytes: u64) -> Self {
         let path = store.path().to_owned();
-        let (tx, rx) = channel::<Record>();
+        let (tx, rx) = RecorderSender::bounded(RECORD_QUEUE_CAPACITY);
+        let dropped = Arc::clone(&tx.dropped);
         let thread = std::thread::Builder::new()
             .name("recorder".into())
-            .spawn(move || run_writer(&mut store, &rx, retention_s, max_bytes))
+            .spawn(move || run_writer(&mut store, &rx, &dropped, retention_s, max_bytes))
             .expect("spawn recorder thread");
         Self {
             path,
-            tx: Some(tx),
+            tx,
             thread: Some(thread),
         }
     }
@@ -509,22 +559,31 @@ impl Recorder {
         &self.path
     }
 
-    /// A sender for the engine. Sending fails only after the recorder has stopped.
-    pub fn sender(&self) -> Sender<Record> {
-        self.tx.clone().expect("recorder is running until dropped")
+    /// A sender for the engine, shared with the recorder.
+    pub fn sender(&self) -> RecorderSender {
+        self.tx.clone()
     }
 }
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.tx = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        // Ok, close the actual sender before joining. Dropping just our copy isn't enough.
+        self.tx.close();
+        if let Some(t) = self.thread.take()
+            && t.join().is_err()
+        {
+            tracing::error!("recorder thread panicked; recording may be incomplete");
         }
     }
 }
 
-fn run_writer(store: &mut Store, rx: &Receiver<Record>, retention_s: f64, max_bytes: u64) {
+fn run_writer(
+    store: &mut Store,
+    rx: &Receiver<Record>,
+    dropped: &AtomicU64,
+    retention_s: f64,
+    max_bytes: u64,
+) {
     let mut buf: Vec<Record> = Vec::new();
     let mut last_commit = Instant::now();
     let mut last_retention: Option<Instant> = None;
@@ -549,6 +608,10 @@ fn run_writer(store: &mut Store, rx: &Receiver<Record>, retention_s: f64, max_by
                     tracing::error!(error = %e, dropped = buf.len(), "recording failed; these records are lost");
                 }
                 buf.clear();
+            }
+            let lost = dropped.swap(0, Ordering::Relaxed);
+            if lost > 0 {
+                tracing::warn!(dropped = lost, "recording queue full; records lost");
             }
             last_commit = Instant::now();
         }
@@ -870,6 +933,29 @@ mod tests {
     }
 
     #[test]
+    fn bounded_queue_rejects_new_records_and_recovers_when_drained() {
+        let (tx, rx) = RecorderSender::bounded(2);
+        let clone = tx.clone();
+        let first = state(1.0);
+        let second = state(2.0);
+        let third = state(3.0);
+        assert_eq!(tx.try_send(first.clone()), Ok(()));
+        assert_eq!(clone.try_send(second.clone()), Ok(()));
+        assert_eq!(tx.try_send(third.clone()), Err(RecordSendError::Full));
+        assert_eq!(tx.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.try_recv().unwrap(), first);
+        assert_eq!(clone.try_send(third.clone()), Ok(()));
+        tx.close();
+        assert_eq!(clone.try_send(state(4.0)), Err(RecordSendError::Closed));
+        assert_eq!(rx.try_recv().unwrap(), second);
+        assert_eq!(rx.try_recv().unwrap(), third);
+        assert_eq!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
     fn the_recorder_thread_commits_and_flushes_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("r.db");
@@ -877,11 +963,23 @@ mod tests {
         let tx = rec.sender();
         let now = Utc::now().unwrap();
         for i in 0..50 {
-            tx.send(tel(now.0 + f64::from(i), Some(f64::from(i)), None))
+            tx.try_send(tel(now.0 + f64::from(i), Some(f64::from(i)), None))
                 .unwrap();
         }
-        drop(tx);
-        drop(rec);
+        // Deliberately keep a sender alive. The recorder still has to stop.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            drop(rec);
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("recorder didn't shut down with a sender still alive");
+        join.join().unwrap();
+        assert_eq!(
+            tx.try_send(tel(now.0, None, None)),
+            Err(RecordSendError::Closed)
+        );
         let s = Store::open(&p).unwrap();
         assert_eq!(
             s.count("telemetry").unwrap(),

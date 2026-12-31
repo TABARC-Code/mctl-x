@@ -31,7 +31,7 @@ use mctl_core::world::{
     SourceView, TelemetryItem, TelemetryView, Track, TrackPoint, VehicleView, World,
 };
 use mctl_sources::tasks::{DataInfo, Event, Payload, SourceKey, SourceSet, TelemetryMeta};
-use mctl_store::{Record, Recorder};
+use mctl_store::{Record, RecordSendError, Recorder, RecorderSender};
 
 use crate::clock::Clock;
 
@@ -132,7 +132,7 @@ pub struct Model {
     latch: Latch,
     prev_conditions: HashSet<String>,
     first_wall_s: Option<f64>,
-    recorder: Option<Sender<Record>>,
+    recorder: Option<RecorderSender>,
     state_period_s: f64,
     last_state_rec_s: f64,
     prev: HashMap<String, Observed>,
@@ -411,18 +411,18 @@ impl Model {
         self.log.push_back(LogEntry { at, text });
     }
 
-    /// Send a record to the recorder, if there is one. A recorder that has gone away is logged once
-    /// and then dropped, so a dead disk cannot slow the engine.
+    /// Offer a record without waiting for disk I/O. A closed recorder is dropped.
     fn record(&mut self, r: Record) {
+        // A full queue isn't a dead recorder. It'll count the missed records and carry on.
         if let Some(tx) = &self.recorder
-            && tx.send(r).is_err()
+            && tx.try_send(r) == Err(RecordSendError::Closed)
         {
             tracing::error!("the recorder has stopped; recording is off");
             self.recorder = None;
         }
     }
 
-    pub fn set_recorder(&mut self, tx: Sender<Record>) {
+    pub fn set_recorder(&mut self, tx: RecorderSender) {
         self.recorder = Some(tx);
     }
 
@@ -3355,7 +3355,7 @@ mod tests {
         use mctl_core::command::Command as C;
         let _ = C::Ack;
         let mut m = model();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = RecorderSender::bounded(4_000);
         m.set_recorder(tx);
         m.set_telemetry(vec![meta("USLAB000058")]);
         feed(&mut m, true, true);
@@ -3427,9 +3427,24 @@ mod tests {
     }
 
     #[test]
+    fn a_full_recorder_queue_does_not_disable_recording() {
+        let mut m = model();
+        let (tx, rx) = RecorderSender::bounded(1);
+        m.set_recorder(tx);
+        let first = Record::log_event(Utc(1.0), None, "log", "first");
+        let next = Record::log_event(Utc(2.0), None, "log", "next");
+        m.record(first.clone());
+        m.record(next.clone());
+        assert!(m.recorder.is_some());
+        assert_eq!(rx.try_recv().unwrap(), first);
+        m.record(next.clone());
+        assert_eq!(rx.try_recv().unwrap(), next);
+    }
+
+    #[test]
     fn a_stopped_recorder_is_dropped_without_disturbing_the_engine() {
         let mut m = model();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = RecorderSender::bounded(4_000);
         m.set_recorder(tx);
         drop(rx);
         m.apply(Event::Telemetry {
