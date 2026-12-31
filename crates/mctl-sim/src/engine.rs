@@ -31,7 +31,7 @@ use mctl_core::world::{
     SourceView, TelemetryItem, TelemetryView, Track, TrackPoint, VehicleView, World,
 };
 use mctl_sources::tasks::{DataInfo, Event, Payload, SourceKey, SourceSet, TelemetryMeta};
-use mctl_store::{Record, RecordSendError, Recorder, RecorderSender};
+use mctl_store::{Record, RecordSendError, Recorder, RecorderHealth, RecorderSender};
 
 use crate::clock::Clock;
 
@@ -2249,6 +2249,13 @@ pub struct Engine {
     thread: Option<JoinHandle<()>>,
     /// Dropped last, after the engine thread has stopped sending, so its queue is flushed.
     _recorder: Option<Recorder>,
+}
+
+impl Engine {
+    /// None when recording wasn't started (disabled or unavailable at startup).
+    pub fn recording_health(&self) -> Option<RecorderHealth> {
+        self._recorder.as_ref().map(Recorder::health)
+    }
 }
 
 impl Drop for Engine {

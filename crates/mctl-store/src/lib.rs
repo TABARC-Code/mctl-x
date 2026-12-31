@@ -589,6 +589,53 @@ struct PendingRecord {
     _reservation: Reservation,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecorderStatus {
+    Active,
+    Degraded,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StorageHealth {
+    pub sampled_at: Utc,
+    pub used_bytes: u64,
+    pub allocated_bytes: u64,
+    pub file_bytes: u64,
+    pub target_bytes: u64,
+}
+
+/// Session counters, not row counts (a successful batch can deduplicate element sets).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecorderHealth {
+    pub status: RecorderStatus,
+    pub accepted_records: u64,
+    pub committed_records: u64,
+    pub rejected_records: u64,
+    pub failed_records: u64,
+    pub last_success_utc: Option<Utc>,
+    pub last_batch_failed: bool,
+    /// Approximate retained memory, including the writer's current batch.
+    pub pending_bytes: usize,
+    pub memory_budget_bytes: usize,
+    pub storage: Option<StorageHealth>,
+    pub retention_failed: bool,
+    pub storage_measurement_failed: bool,
+}
+
+#[derive(Default)]
+struct HealthState {
+    accepted_records: u64,
+    committed_records: u64,
+    rejected_records: u64,
+    failed_records: u64,
+    last_success_utc: Option<Utc>,
+    last_batch_failed: bool,
+    storage: Option<StorageHealth>,
+    retention_failed: bool,
+    storage_measurement_failed: bool,
+}
+
 /// Clones share the same bounded queue and can all be closed by the recorder.
 #[derive(Clone)]
 pub struct RecorderSender {
@@ -597,6 +644,7 @@ pub struct RecorderSender {
     used: Arc<AtomicUsize>,
     limit: usize,
     receiver_closed: Arc<AtomicBool>,
+    health: Arc<Mutex<HealthState>>,
 }
 
 /// A receiver for the bounded recording queue.
@@ -636,6 +684,7 @@ impl RecorderSender {
                 used: Arc::new(AtomicUsize::new(0)),
                 limit,
                 receiver_closed: Arc::clone(&closed),
+                health: Arc::new(Mutex::new(HealthState::default())),
             },
             RecorderReceiver { rx, closed },
         )
@@ -649,10 +698,12 @@ impl RecorderSender {
             return Err(RecordSendError::Closed);
         }
 
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = record.retained_bytes();
         // Producers are serialised here; the receiver can only release reservations.
         if bytes > self.limit.saturating_sub(self.used.load(Ordering::Relaxed)) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            health.rejected_records = health.rejected_records.saturating_add(1);
             return Err(RecordSendError::Full);
         }
         self.used.fetch_add(bytes, Ordering::Relaxed);
@@ -664,12 +715,51 @@ impl RecorderSender {
             },
         };
         match tx.try_send(pending) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                health.accepted_records = health.accepted_records.saturating_add(1);
+                Ok(())
+            }
             Err(TrySendError::Full(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+                health.rejected_records = health.rejected_records.saturating_add(1);
                 Err(RecordSendError::Full)
             }
             Err(TrySendError::Disconnected(_)) => Err(RecordSendError::Closed),
+        }
+    }
+
+    /// Show the live recorder state without touching SQLite or the filesystem.
+    pub fn health(&self) -> RecorderHealth {
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        let status = if tx.is_none() || self.receiver_closed.load(Ordering::Relaxed) {
+            RecorderStatus::Unavailable
+        } else if health.rejected_records > 0
+            || health.failed_records > 0
+            || health.retention_failed
+            || health.storage_measurement_failed
+            || health.storage.is_some_and(|s| {
+                s.used_bytes > s.target_bytes || s.file_bytes > s.target_bytes
+            })
+        {
+            // Still a gap even if the next write works. Leave it showing.
+            RecorderStatus::Degraded
+        } else {
+            RecorderStatus::Active
+        };
+        RecorderHealth {
+            status,
+            accepted_records: health.accepted_records,
+            committed_records: health.committed_records,
+            rejected_records: health.rejected_records,
+            failed_records: health.failed_records,
+            last_success_utc: health.last_success_utc,
+            last_batch_failed: health.last_batch_failed,
+            pending_bytes: self.used.load(Ordering::Relaxed),
+            memory_budget_bytes: self.limit,
+            storage: health.storage,
+            retention_failed: health.retention_failed,
+            storage_measurement_failed: health.storage_measurement_failed,
         }
     }
 
@@ -691,9 +781,12 @@ impl Recorder {
         let path = store.path().to_owned();
         let (tx, rx) = RecorderSender::bounded(RECORD_QUEUE_CAPACITY);
         let dropped = Arc::clone(&tx.dropped);
+        let health = Arc::clone(&tx.health);
         let thread = std::thread::Builder::new()
             .name("recorder".into())
-            .spawn(move || run_writer(&mut store, &rx, &dropped, retention_s, max_bytes))
+            .spawn(move || {
+                run_writer(&mut store, &rx, &dropped, &health, retention_s, max_bytes)
+            })
             .expect("spawn recorder thread");
         Self {
             path,
@@ -705,6 +798,10 @@ impl Recorder {
     /// The database being written, for readers.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn health(&self) -> RecorderHealth {
+        self.tx.health()
     }
 
     /// A sender for the engine, shared with the recorder.
@@ -746,6 +843,7 @@ fn run_writer(
     store: &mut Store,
     rx: &RecorderReceiver,
     dropped: &AtomicU64,
+    health: &Mutex<HealthState>,
     retention_s: f64,
     max_bytes: u64,
 ) {
@@ -769,8 +867,25 @@ fn run_writer(
             || last_commit.elapsed().as_secs_f64() >= COMMIT_EVERY_S
         {
             if !buf.is_empty() {
-                if let Err(e) = retry_busy(|| store.write_records(buf.iter().map(|p| &p.record))) {
+                let result = retry_busy(|| store.write_records(buf.iter().map(|p| &p.record)));
+                if let Err(e) = &result {
                     tracing::error!(error = %e, dropped = buf.len(), "recording failed; these records are lost");
+                }
+                let now = Utc::now().ok();
+                {
+                    let mut state = health.lock().unwrap_or_else(|e| e.into_inner());
+                    if result.is_ok() {
+                        state.committed_records =
+                            state.committed_records.saturating_add(buf.len() as u64);
+                        state.last_batch_failed = false;
+                        if let Some(now) = now {
+                            state.last_success_utc = Some(now);
+                        }
+                    } else {
+                        state.failed_records =
+                            state.failed_records.saturating_add(buf.len() as u64);
+                        state.last_batch_failed = true;
+                    }
                 }
                 buf.clear();
             }
@@ -787,18 +902,25 @@ fn run_writer(
             && let Ok(now) = Utc::now()
         {
             last_retention = Some(Instant::now());
+            let mut retention_failed = false;
             match store.prune_by_age(now, retention_s) {
                 Ok(n) if n > 0 => tracing::info!(by_age = n, "retention pruned rows"),
-                Err(e) => tracing::error!(error = %e, "age retention failed"),
+                Err(e) => {
+                    retention_failed = true;
+                    tracing::error!(error = %e, "age retention failed");
+                }
                 _ => {}
             }
             match store.prune_by_size(max_bytes) {
                 Ok(n) if n > 0 => tracing::info!(by_size = n, "retention pruned rows"),
-                Err(e) => tracing::error!(error = %e, "size retention failed"),
+                Err(e) => {
+                    retention_failed = true;
+                    tracing::error!(error = %e, "size retention failed");
+                }
                 _ => {}
             }
             // Ok so used pages and what's actually on disk aren't quite the same thing.
-            match (store.used_bytes(), store.size_bytes(), store.file_bytes()) {
+            let storage = match (store.used_bytes(), store.size_bytes(), store.file_bytes()) {
                 (Ok(used), Ok(allocated), Ok(files)) => {
                     tracing::debug!(
                         used_bytes = used,
@@ -821,10 +943,25 @@ fn run_writer(
                             "recording files exceed size target; includes WAL and reusable pages"
                         );
                     }
+                    Some(StorageHealth {
+                        sampled_at: now,
+                        used_bytes: used,
+                        allocated_bytes: allocated,
+                        file_bytes: files,
+                        target_bytes: max_bytes,
+                    })
                 }
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                    tracing::error!(error = %e, "recording storage measurement failed")
+                    tracing::error!(error = %e, "recording storage measurement failed");
+                    None
                 }
+            };
+            let mut state = health.lock().unwrap_or_else(|e| e.into_inner());
+            state.retention_failed = retention_failed;
+            state.storage_measurement_failed = storage.is_none();
+            // Keep the old sample? yes, just flag it as stale.
+            if storage.is_some() {
+                state.storage = storage;
             }
         }
         if closed {
@@ -1200,6 +1337,45 @@ mod tests {
     }
 
     #[test]
+    fn recorder_health_counts_pressure_without_forgetting_the_loss() {
+        let (tx, rx) = RecorderSender::bounded(1);
+        assert_eq!(tx.health().status, RecorderStatus::Active);
+        assert_eq!(tx.try_send(state(1.0)), Ok(()));
+        assert_eq!(tx.try_send(state(2.0)), Err(RecordSendError::Full));
+        let h = tx.health();
+        assert_eq!(h.status, RecorderStatus::Degraded);
+        assert_eq!(h.accepted_records, 1);
+        assert_eq!(h.rejected_records, 1);
+        assert!(h.pending_bytes > 0);
+        rx.try_recv().unwrap();
+        assert_eq!(tx.try_send(state(3.0)), Ok(()));
+        assert_eq!(tx.health().rejected_records, 1);
+        assert_eq!(tx.health().status, RecorderStatus::Degraded);
+        drop(rx);
+        assert_eq!(tx.health().status, RecorderStatus::Unavailable);
+    }
+
+    #[test]
+    fn recorder_health_reports_failed_batches() {
+        let (_d, s) = store();
+        s.conn.execute_batch("DROP TABLE telemetry").unwrap();
+        let rec = Recorder::start(s, 30.0 * 86_400.0, u64::MAX);
+        let tx = rec.sender();
+        tx.try_send(tel(Utc::now().unwrap().0, Some(1.0), None))
+            .unwrap();
+        drop(rec);
+        let h = tx.health();
+        assert_eq!(h.status, RecorderStatus::Unavailable);
+        assert_eq!(h.accepted_records, 1);
+        assert_eq!(h.committed_records, 0);
+        assert_eq!(h.failed_records, 1);
+        assert_eq!(h.pending_bytes, 0);
+        assert!(h.last_batch_failed);
+        assert!(h.retention_failed);
+        assert!(h.last_success_utc.is_none());
+    }
+
+    #[test]
     fn memory_budget_includes_records_already_in_the_writer_batch() {
         let sample = state(1.0);
         let bytes = sample.retained_bytes();
@@ -1336,6 +1512,15 @@ mod tests {
             tx.try_send(tel(now.0, None, None)),
             Err(RecordSendError::Closed)
         );
+        let h = tx.health();
+        assert_eq!(h.status, RecorderStatus::Unavailable);
+        assert_eq!(h.accepted_records, 50);
+        assert_eq!(h.committed_records, 50);
+        assert_eq!(h.failed_records, 0);
+        assert_eq!(h.rejected_records, 0);
+        assert_eq!(h.pending_bytes, 0);
+        assert!(h.last_success_utc.is_some());
+        assert!(h.storage.is_some());
         let s = Store::open(&p).unwrap();
         assert_eq!(
             s.count("telemetry").unwrap(),
